@@ -36,7 +36,10 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -46,21 +49,31 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
     static final int BG = 0xFF111111, CARD = 0xFF1E1E20, TXT = 0xFFEDEDED, SUB = 0xFF9A9A9A, ACC = 0xFF25D366;
     static final float[] SPEEDS = {1f, 1.25f, 1.5f, 2f};
     static final String[] SPEED_NAMES = {"1x", "1.25x", "1.5x", "2x"};
+    static final Pattern AUDIO_REF_PATTERN = Pattern.compile(
+            "([\\w\\-.:/\\\\ ]+?\\.(?:opus|ogg|oga|m4a|mp3|aac|wav|amr|3gp))",
+            Pattern.CASE_INSENSITIVE
+    );
 
     static class Item {
         String path;
+        String text;
+        String audioRef;
+        Item linkedAudio;
         long time, len;
-        boolean voice, sent;
+        boolean voice, sent, isTextOnly;
         String label;
 
         String key() {
-            return path + "|" + len;
+            String base = path != null ? path : ("txt:" + time + ":" + len);
+            return base + "|" + len;
         }
     }
 
@@ -83,7 +96,7 @@ public class MainActivity extends Activity {
     ListView list;
     BaseAdapter adapter;
     TextView banner;
-    final TextView[] chips = new TextView[3];
+    final TextView[] chips = new TextView[4];
     LinearLayout player;
     TextView pTitle, pTime, bPlay, bSpeed;
     SeekBar seek;
@@ -139,7 +152,7 @@ public class MainActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(dp(16), dp(12), dp(4), dp(4));
-        head.addView(tv("Голосовые WhatsApp", 20, TXT, true),
+        head.addView(tv("Голосовые и тексты WA", 20, TXT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView bRefresh = tv("↻", 24, TXT, false);
         bRefresh.setPadding(dp(14), dp(6), dp(14), dp(6));
@@ -154,11 +167,11 @@ public class MainActivity extends Activity {
         // chips
         LinearLayout chipRow = new LinearLayout(this);
         chipRow.setPadding(dp(12), dp(4), dp(12), dp(8));
-        String[] cn = {"Все", "Голосовые", "Аудио"};
-        for (int i = 0; i < 3; i++) {
+        String[] cn = {"Все", "Голосовые", "Аудио", "Тексты"};
+        for (int i = 0; i < cn.length; i++) {
             final int idx = i;
             TextView c = tv(cn[i], 14, TXT, false);
-            c.setPadding(dp(14), dp(7), dp(14), dp(7));
+            c.setPadding(dp(13), dp(7), dp(13), dp(7));
             c.setOnClickListener(v -> {
                 filter = idx;
                 updateChips();
@@ -193,9 +206,21 @@ public class MainActivity extends Activity {
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, view, pos, id) -> {
             Object o = rows.get(pos);
-            if (o instanceof Item) toggle((Item) o);
+            if (!(o instanceof Item)) return;
+            Item it = (Item) o;
+            if (it.isTextOnly) {
+                if (it.linkedAudio != null) {
+                    toggle(it.linkedAudio);
+                } else {
+                    toast(it.audioRef != null
+                            ? "Аудио не найдено: " + it.audioRef
+                            : "В тексте не указан аудиофайл");
+                }
+            } else {
+                toggle(it);
+            }
         });
-        TextView empty = tv("Голосовых сообщений не найдено", 16, SUB, false);
+        TextView empty = tv("Сообщений и текстов не найдено", 16, SUB, false);
         empty.setGravity(Gravity.CENTER);
         FrameLayout fl = new FrameLayout(this);
         fl.addView(list, new FrameLayout.LayoutParams(
@@ -278,7 +303,7 @@ public class MainActivity extends Activity {
     }
 
     void updateChips() {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < chips.length; i++) {
             GradientDrawable g = new GradientDrawable();
             g.setCornerRadius(dp(18));
             g.setColor(i == filter ? ACC : CARD);
@@ -346,7 +371,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------- loading ----------
+    // ---------- loading & linking texts with audio ----------
 
     void reload() {
         updateBanner();
@@ -358,8 +383,15 @@ public class MainActivity extends Activity {
         final boolean namesOn = sp.getBoolean("names_on", true);
         try {
             scanEx.execute(() -> {
-                final ArrayList<Item> res = scan();
-                if (namesOn) match(res);
+                final ArrayList<Item> audios = scan();
+                if (namesOn) match(audios);
+                final ArrayList<Item> texts = scanTexts(audios);
+
+                final ArrayList<Item> res = new ArrayList<>(audios.size() + texts.size());
+                res.addAll(audios);
+                res.addAll(texts);
+                Collections.sort(res, (a, b) -> Long.compare(b.time, a.time));
+
                 h.post(() -> {
                     all = res;
                     rebuild();
@@ -415,6 +447,85 @@ public class MainActivity extends Activity {
                 || l.endsWith(".amr") || l.endsWith(".3gp");
     }
 
+    ArrayList<Item> scanTexts(ArrayList<Item> audios) {
+        ArrayList<Item> out = new ArrayList<>();
+        File base = Environment.getExternalStorageDirectory();
+        File[] textDirs = {
+                new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaVoiceTexts"),
+                new File(base, "WaVoice/Texts")
+        };
+        for (File dir : textDirs) {
+            if (!dir.isDirectory()) continue;
+            File[] fs = dir.listFiles();
+            if (fs == null) continue;
+            for (File f : fs) {
+                if (!f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                String raw = readTextFile(f);
+                if (raw == null || raw.trim().isEmpty()) continue;
+
+                // Если в одном .txt несколько строк/записей, разбиваем по строкам
+                String[] lines = raw.split("\\r?\\n");
+                for (String line : lines) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    Item tItem = new Item();
+                    tItem.isTextOnly = true;
+                    tItem.text = trimmed;
+                    tItem.time = f.lastModified();
+                    tItem.len = trimmed.length();
+                    tItem.audioRef = extractAudioRef(trimmed);
+                    tItem.linkedAudio = findAudioByRef(tItem.audioRef, audios, tItem.time);
+                    out.add(tItem);
+                }
+            }
+        }
+        return out;
+    }
+
+    static String readTextFile(File f) {
+        try (FileInputStream fis = new FileInputStream(f);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int r;
+            while ((r = fis.read(buf)) != -1) {
+                bos.write(buf, 0, r);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static String extractAudioRef(String text) {
+        if (TextUtils.isEmpty(text)) return null;
+        Matcher m = AUDIO_REF_PATTERN.matcher(text);
+        if (m.find()) {
+            String raw = m.group(1).trim();
+            int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+            return slash >= 0 ? raw.substring(slash + 1) : raw;
+        }
+        return null;
+    }
+
+    static Item findAudioByRef(String ref, ArrayList<Item> audios, long hintTime) {
+        if (TextUtils.isEmpty(ref) || audios == null || audios.isEmpty()) return null;
+        String target = ref.toLowerCase(Locale.ROOT);
+        Item best = null;
+        long bestDiff = Long.MAX_VALUE;
+        for (Item a : audios) {
+            if (a.path == null) continue;
+            String name = new File(a.path).getName().toLowerCase(Locale.ROOT);
+            if (name.equals(target) || name.contains(target) || target.contains(name)) {
+                long diff = Math.abs(a.time - hintTime);
+                if (best == null || diff < bestDiff) {
+                    best = a;
+                    bestDiff = diff;
+                }
+            }
+        }
+        return best;
+    }
+
     void match(ArrayList<Item> items) {
         ArrayList<Store.Rec> recs = Store.load(this);
         if (recs.isEmpty()) return;
@@ -443,8 +554,9 @@ public class MainActivity extends Activity {
         rows.clear();
         String last = null;
         for (Item it : all) {
-            if (filter == 1 && !it.voice) continue;
-            if (filter == 2 && it.voice) continue;
+            if (filter == 1 && (it.isTextOnly || !it.voice)) continue;
+            if (filter == 2 && (it.isTextOnly || it.voice)) continue;
+            if (filter == 3 && !it.isTextOnly) continue;
             String day = dayLabel(it.time);
             if (!day.equals(last)) {
                 rows.add(day);
@@ -484,6 +596,9 @@ public class MainActivity extends Activity {
     }
 
     String titleOf(Item it) {
+        if (it.isTextOnly) {
+            return it.text != null ? it.text : "Текст";
+        }
         if (it.sent) return "Вы";
         if (it.label != null) return it.label;
         return it.voice ? "Голосовое сообщение" : "Аудиофайл";
@@ -499,6 +614,7 @@ public class MainActivity extends Activity {
     }
 
     void requestDur(final Item it) {
+        if (it.path == null) return;
         final String k = it.key();
         if (pending.contains(k)) return;
         pending.add(k);
@@ -551,6 +667,7 @@ public class MainActivity extends Activity {
     }
 
     void toggle(Item it) {
+        if (it == null || it.path == null) return;
         if (it == cur && mp != null) {
             try {
                 if (mp.isPlaying()) {
@@ -569,6 +686,7 @@ public class MainActivity extends Activity {
     }
 
     void play(Item it) {
+        if (it == null || it.path == null) return;
         releasePlayer();
         MediaPlayer m = null;
         try {
@@ -633,7 +751,11 @@ public class MainActivity extends Activity {
         if (i < 0) return null;
         for (int j = i - 1; j >= 0; j--) {
             Object o = rows.get(j);
-            if (o instanceof Item && !((Item) o).sent) return (Item) o;
+            if (o instanceof Item) {
+                Item cand = (Item) o;
+                if (!cand.isTextOnly && !cand.sent && cand.path != null) return cand;
+                if (cand.isTextOnly && cand.linkedAudio != null) return cand.linkedAudio;
+            }
         }
         return null;
     }
@@ -663,7 +785,7 @@ public class MainActivity extends Activity {
     }
 
     void markPlayed(Item it) {
-        if (played.add(it.path)) {
+        if (it.path != null && played.add(it.path)) {
             sp.edit().putStringSet("played", new HashSet<>(played)).apply();
         }
     }
@@ -689,6 +811,12 @@ public class MainActivity extends Activity {
                 + "которые пришли, пока доступ к уведомлениям был включён и нужный чат не был открыт. "
                 + "Если несколько человек написали в одну минуту, имя может перепутаться.", 13, SUB, false);
         l.addView(hint);
+
+        TextView textHint = tv("Текстовые файлы (.txt) читаются из папок Download/WaVoiceTexts и WaVoice/Texts. "
+                + "Если в тексте указано имя аудиофайла (например, .opus, .m4a, .mp3, .ogg, .wav), "
+                + "кнопка запускает его в плеере.", 13, SUB, false);
+        textHint.setPadding(0, dp(8), 0, dp(4));
+        l.addView(textHint);
 
         TextView status = tv(listenerOn() ? "Доступ к уведомлениям: включён"
                 : "Доступ к уведомлениям: выключен", 14, TXT, true);
@@ -817,7 +945,29 @@ public class MainActivity extends Activity {
             } else {
                 vh = (VH) cv.getTag();
             }
+
             Item it = (Item) o;
+            if (it.isTextOnly) {
+                boolean hasAudio = it.linkedAudio != null;
+                boolean isAudioCur = hasAudio && it.linkedAudio == cur;
+                vh.icon.setText(hasAudio ? (isAudioCur && isPlayingNow() ? "❚❚" : "▶") : "TXT");
+                vh.name.setText(it.text);
+                vh.name.setTextColor(TXT);
+                vh.name.setTypeface(hasAudio && played.contains(it.linkedAudio.path)
+                        ? Typeface.DEFAULT : Typeface.DEFAULT_BOLD);
+                String audioPart;
+                if (hasAudio) {
+                    audioPart = "Аудио: " + new File(it.linkedAudio.path).getName() + " · " + durText(it.linkedAudio);
+                } else if (it.audioRef != null) {
+                    audioPart = "Аудио не найдено (" + it.audioRef + ")";
+                } else {
+                    audioPart = "Без аудио";
+                }
+                vh.sub.setText(timeFmt(it.time) + " · " + audioPart);
+                cv.setBackgroundColor(isAudioCur ? CARD : 0x00000000);
+                return cv;
+            }
+
             boolean isCur = it == cur;
             vh.icon.setText(isCur && isPlayingNow() ? "❚❚" : "▶");
             vh.name.setText(titleOf(it));
