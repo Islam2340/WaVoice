@@ -40,10 +40,8 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Field;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -87,8 +85,7 @@ public class MainActivity extends Activity {
     static class MediaEntry {
         String path;
         long time, len;
-        boolean voice, sent, image, video;
-        String label;
+        boolean sent, image, video;
     }
 
     static class Item {
@@ -427,7 +424,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------- scanning & linking ----------
+    // ---------- scanning & linking from Store ----------
 
     void reload() {
         updateBanner();
@@ -437,16 +434,18 @@ public class MainActivity extends Activity {
             return;
         }
         final boolean namesOn = sp.getBoolean("names_on", true);
+        final ArrayList<Store.Rec> recs = Store.load(this);
+
         try {
             scanEx.execute(() -> {
                 ArrayList<Item> audios = scanAudioItems();
-                if (namesOn) matchLabels(audios);
+                if (namesOn) matchLabels(audios, recs);
 
                 ArrayList<MediaEntry> images = new ArrayList<>();
                 ArrayList<MediaEntry> videos = new ArrayList<>();
                 scanVisualMedia(images, videos);
 
-                ArrayList<Item> texts = scanTextItems(audios, images, videos);
+                ArrayList<Item> texts = buildTextItemsFromStore(recs, audios, images, videos);
 
                 ArrayList<Item> res = new ArrayList<>(audios.size() + texts.size());
                 res.addAll(audios);
@@ -460,6 +459,77 @@ public class MainActivity extends Activity {
             });
         } catch (Exception ignored) {
         }
+    }
+
+    static String extractOptionalText(Store.Rec r) {
+        if (r == null) return null;
+        String[] candidateFields = {"text", "body", "msg", "message", "content", "title"};
+        for (String name : candidateFields) {
+            try {
+                Field f = r.getClass().getField(name);
+                Object val = f.get(r);
+                if (val instanceof String && !((String) val).trim().isEmpty()) {
+                    return ((String) val).trim();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    ArrayList<Item> buildTextItemsFromStore(
+            ArrayList<Store.Rec> recs,
+            ArrayList<Item> audios,
+            ArrayList<MediaEntry> images,
+            ArrayList<MediaEntry> videos
+    ) {
+        ArrayList<Item> out = new ArrayList<>();
+        if (recs == null || recs.isEmpty()) return out;
+
+        for (Store.Rec r : recs) {
+            if (r == null) continue;
+            String body = extractOptionalText(r);
+            String label = r.label != null ? r.label.trim() : null;
+            if (TextUtils.isEmpty(body) && TextUtils.isEmpty(label)) continue;
+
+            Item t = new Item();
+            t.isTextOnly = true;
+            t.time = r.t;
+            t.sender = label != null ? label : "Сообщение";
+            t.text = body != null ? body : label;
+            t.len = t.text.length();
+
+            String fullStr = (t.sender != null ? t.sender + " " : "") + t.text;
+            t.audioRef = extractMatch(AUDIO_REF_PATTERN, fullStr);
+            t.mediaRef = extractMatch(MEDIA_REF_PATTERN, fullStr);
+            t.mentionsVoice = t.audioRef != null || VOICE_HINT_PATTERN.matcher(fullStr).find();
+            t.mentionsPhoto = (t.mediaRef != null && isImageRef(t.mediaRef)) || PHOTO_HINT_PATTERN.matcher(fullStr).find();
+            t.mentionsVideo = (t.mediaRef != null && isVideoRef(t.mediaRef)) || VIDEO_HINT_PATTERN.matcher(fullStr).find();
+
+            if (t.audioRef != null) {
+                t.linkedAudio = findAudioByName(t.audioRef, audios, t.time);
+            }
+            if (t.linkedAudio == null && t.mentionsVoice) {
+                t.linkedAudio = findAudioByTimeAndSender(audios, t.time, t.sender);
+            }
+
+            if (t.mediaRef != null && isImageRef(t.mediaRef)) {
+                t.linkedImage = findMediaByName(t.mediaRef, images, t.time);
+            }
+            if (t.linkedImage == null && t.mentionsPhoto) {
+                t.linkedImage = findMediaByTime(images, t.time);
+            }
+
+            if (t.mediaRef != null && isVideoRef(t.mediaRef)) {
+                t.linkedVideo = findMediaByName(t.mediaRef, videos, t.time);
+            }
+            if (t.linkedVideo == null && t.mentionsVideo) {
+                t.linkedVideo = findMediaByTime(videos, t.time);
+            }
+
+            out.add(t);
+        }
+        return out;
     }
 
     ArrayList<Item> scanAudioItems() {
@@ -556,76 +626,6 @@ public class MainActivity extends Activity {
                 || l.endsWith(".amr") || l.endsWith(".3gp");
     }
 
-    ArrayList<Item> scanTextItems(ArrayList<Item> audios, ArrayList<MediaEntry> images, ArrayList<MediaEntry> videos) {
-        ArrayList<Item> out = new ArrayList<>();
-        File base = Environment.getExternalStorageDirectory();
-        File[] textDirs = {
-                new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaVoiceTexts"),
-                new File(base, "WaVoice/Texts")
-        };
-        for (File dir : textDirs) {
-            if (!dir.isDirectory()) continue;
-            File[] fs = dir.listFiles();
-            if (fs == null) continue;
-            for (File f : fs) {
-                if (!f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
-                String raw = readTextFile(f);
-                if (raw == null || raw.trim().isEmpty()) continue;
-
-                // Поддержка блоков через пустую строку или отдельных строк
-                String[] chunks = raw.contains("\n\n") ? raw.split("\\r?\\n\\s*\\r?\\n") : raw.split("\\r?\\n");
-                for (String chunk : chunks) {
-                    String clean = chunk.trim();
-                    if (clean.isEmpty()) continue;
-
-                    Item t = new Item();
-                    t.isTextOnly = true;
-                    t.time = f.lastModified();
-                    t.len = clean.length();
-
-                    String[] lines = clean.split("\\r?\\n");
-                    if (lines.length >= 2 && lines[0].length() <= 60 && !lines[0].contains(".")) {
-                        t.sender = lines[0].trim();
-                        t.text = clean.substring(lines[0].length()).trim();
-                    } else {
-                        t.text = clean;
-                    }
-
-                    String fullStr = (t.sender != null ? t.sender + " " : "") + t.text;
-                    t.audioRef = extractMatch(AUDIO_REF_PATTERN, fullStr);
-                    t.mediaRef = extractMatch(MEDIA_REF_PATTERN, fullStr);
-                    t.mentionsVoice = t.audioRef != null || VOICE_HINT_PATTERN.matcher(fullStr).find();
-                    t.mentionsPhoto = (t.mediaRef != null && isImageRef(t.mediaRef)) || PHOTO_HINT_PATTERN.matcher(fullStr).find();
-                    t.mentionsVideo = (t.mediaRef != null && isVideoRef(t.mediaRef)) || VIDEO_HINT_PATTERN.matcher(fullStr).find();
-
-                    if (t.audioRef != null) {
-                        t.linkedAudio = findAudioByName(t.audioRef, audios, t.time);
-                    }
-                    if (t.linkedAudio == null && t.mentionsVoice) {
-                        t.linkedAudio = findAudioByTimeAndSender(audios, t.time, t.sender);
-                    }
-
-                    if (t.mediaRef != null && isImageRef(t.mediaRef)) {
-                        t.linkedImage = findMediaByName(t.mediaRef, images, t.time);
-                    }
-                    if (t.linkedImage == null && t.mentionsPhoto) {
-                        t.linkedImage = findMediaByTime(images, t.time);
-                    }
-
-                    if (t.mediaRef != null && isVideoRef(t.mediaRef)) {
-                        t.linkedVideo = findMediaByName(t.mediaRef, videos, t.time);
-                    }
-                    if (t.linkedVideo == null && t.mentionsVideo) {
-                        t.linkedVideo = findMediaByTime(videos, t.time);
-                    }
-
-                    out.add(t);
-                }
-            }
-        }
-        return out;
-    }
-
     static boolean isImageRef(String ref) {
         String l = ref.toLowerCase(Locale.ROOT);
         return l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp");
@@ -667,7 +667,7 @@ public class MainActivity extends Activity {
 
     static Item findAudioByTimeAndSender(ArrayList<Item> audios, long hintTime, String sender) {
         Item best = null;
-        long bestDiff = 180000; // 3 минуты
+        long bestDiff = 180000;
         for (Item a : audios) {
             if (a.path == null) continue;
             long d = Math.abs(a.time - hintTime);
@@ -712,23 +712,8 @@ public class MainActivity extends Activity {
         return best;
     }
 
-    static String readTextFile(File f) {
-        try (FileInputStream fis = new FileInputStream(f);
-             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[4096];
-            int r;
-            while ((r = fis.read(buf)) != -1) {
-                bos.write(buf, 0, r);
-            }
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    void matchLabels(ArrayList<Item> items) {
-        ArrayList<Store.Rec> recs = Store.load(this);
-        if (recs.isEmpty()) return;
+    void matchLabels(ArrayList<Item> items, ArrayList<Store.Rec> recs) {
+        if (recs == null || recs.isEmpty()) return;
         boolean[] used = new boolean[recs.size()];
         for (int i = items.size() - 1; i >= 0; i--) {
             Item it = items.get(i);
@@ -1109,8 +1094,8 @@ public class MainActivity extends Activity {
         });
         l.addView(swNames);
 
-        TextView hint = tv("Тексты читаются из папок Download/WaVoiceTexts и WaVoice/Texts. "
-                + "Кнопка ▶ в тексте включает связанное аудио (по имени файла или времени), "
+        TextView hint = tv("Записи берутся из Store (уведомления WhatsApp). "
+                + "Кнопка ▶ в карточке запускает связанное аудио (по имени файла или времени), "
                 + "а миниатюра открывает фото или видео.", 13, SUB, false);
         l.addView(hint);
 
@@ -1280,13 +1265,12 @@ public class MainActivity extends Activity {
                 boolean isAudioCur = hasAudio && it.linkedAudio == cur;
 
                 vh.icon.setText(hasAudio ? (isAudioCur && isPlayingNow() ? "❚❚" : "▶") : "T");
-                vh.name.setText(it.sender != null ? it.sender : "Текст");
+                vh.name.setText(it.sender != null ? it.sender : "Сообщение");
                 vh.name.setTextColor(ACC);
 
                 vh.body.setVisibility(View.VISIBLE);
                 vh.body.setText(it.text);
 
-                // Кнопка прослушивания внутри текстовой записи
                 if (hasAudio || it.mentionsVoice) {
                     vh.playBtn.setVisibility(View.VISIBLE);
                     vh.playBtn.setText(isAudioCur && isPlayingNow() ? "❚❚" : "▶");
@@ -1300,7 +1284,6 @@ public class MainActivity extends Activity {
                     vh.playBtn.setOnClickListener(null);
                 }
 
-                // Предпросмотр фото или видео
                 if (it.linkedVideo != null) {
                     vh.thumbBox.setVisibility(View.VISIBLE);
                     vh.mediaBadge.setText("▶ ВИДЕО");
@@ -1333,7 +1316,6 @@ public class MainActivity extends Activity {
                 return cv;
             }
 
-            // Обычный аудио/голосовой элемент
             boolean isCur = it == cur;
             vh.playBtn.setVisibility(View.GONE);
             vh.thumbBox.setVisibility(View.GONE);
