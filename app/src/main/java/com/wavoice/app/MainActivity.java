@@ -7,6 +7,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -28,6 +31,7 @@ import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
@@ -45,6 +49,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -57,36 +62,73 @@ public class MainActivity extends Activity {
     static final int BG = 0xFF111111, CARD = 0xFF1E1E20, TXT = 0xFFEDEDED, SUB = 0xFF9A9A9A, ACC = 0xFF25D366;
     static final float[] SPEEDS = {1f, 1.25f, 1.5f, 2f};
     static final String[] SPEED_NAMES = {"1x", "1.25x", "1.5x", "2x"};
+
     static final Pattern AUDIO_REF_PATTERN = Pattern.compile(
             "([\\w\\-.:/\\\\ ]+?\\.(?:opus|ogg|oga|m4a|mp3|aac|wav|amr|3gp))",
             Pattern.CASE_INSENSITIVE
     );
+    static final Pattern MEDIA_REF_PATTERN = Pattern.compile(
+            "([\\w\\-.:/\\\\ ]+?\\.(?:jpg|jpeg|png|webp|mp4|mkv|3gp|mov))",
+            Pattern.CASE_INSENSITIVE
+    );
+    static final Pattern VOICE_HINT_PATTERN = Pattern.compile(
+            "(голосово[е|й|м]|аудио|voice|ptt|audio)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
+    static final Pattern PHOTO_HINT_PATTERN = Pattern.compile(
+            "(фото|изображен|картинк|photo|image|img|отправлено фото)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
+    static final Pattern VIDEO_HINT_PATTERN = Pattern.compile(
+            "(видео|video|vid)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
+
+    static class MediaEntry {
+        String path;
+        long time, len;
+        boolean voice, sent, image, video;
+        String label;
+    }
 
     static class Item {
         String path;
+        String sender;
         String text;
         String audioRef;
+        String mediaRef;
         Item linkedAudio;
+        MediaEntry linkedImage;
+        MediaEntry linkedVideo;
+        boolean mentionsVoice, mentionsPhoto, mentionsVideo;
         long time, len;
         boolean voice, sent, isTextOnly;
         String label;
 
         String key() {
-            String base = path != null ? path : ("txt:" + time + ":" + len);
+            String base = path != null ? path : ("txt:" + time + ":" + len + ":" + (text != null ? text.hashCode() : 0));
             return base + "|" + len;
         }
     }
 
     static class VH {
-        TextView icon, name, sub;
+        TextView icon, name, body, sub, playBtn, mediaBadge;
+        ImageView thumb;
+        FrameLayout thumbBox;
+        LinearLayout bodyRow;
     }
 
     SharedPreferences sp, durp;
     final Handler h = new Handler(Looper.getMainLooper());
     final ExecutorService scanEx = Executors.newSingleThreadExecutor();
     final ExecutorService durEx = Executors.newSingleThreadExecutor();
+    final ExecutorService thumbEx = Executors.newCachedThreadPool();
+
     ArrayList<Item> all = new ArrayList<>();
     final ArrayList<Object> rows = new ArrayList<>();
+    final HashMap<String, Bitmap> thumbCache = new HashMap<>();
+    final HashSet<String> thumbPending = new HashSet<>();
+
     HashSet<String> played = new HashSet<>();
     final HashSet<String> pending = new HashSet<>();
     boolean refreshPosted = false, dragging = false;
@@ -98,7 +140,7 @@ public class MainActivity extends Activity {
     TextView banner;
     final TextView[] chips = new TextView[4];
     LinearLayout player;
-    TextView pTitle, pTime, bPlay, bSpeed;
+    TextView pTitle, pTime, bPlay, bSpeed, bClose;
     SeekBar seek;
     MediaPlayer mp;
     Item cur;
@@ -117,8 +159,6 @@ public class MainActivity extends Activity {
             }
         }
     };
-
-    // ---------- UI ----------
 
     int dp(int v) {
         return (int) (v * density + 0.5f);
@@ -152,7 +192,7 @@ public class MainActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(dp(16), dp(12), dp(4), dp(4));
-        head.addView(tv("Голосовые и тексты WA", 20, TXT, true),
+        head.addView(tv("Голосовые WhatsApp", 20, TXT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView bRefresh = tv("↻", 24, TXT, false);
         bRefresh.setPadding(dp(14), dp(6), dp(14), dp(6));
@@ -171,7 +211,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < cn.length; i++) {
             final int idx = i;
             TextView c = tv(cn[i], 14, TXT, false);
-            c.setPadding(dp(13), dp(7), dp(13), dp(7));
+            c.setPadding(dp(14), dp(7), dp(14), dp(7));
             c.setOnClickListener(v -> {
                 filter = idx;
                 updateChips();
@@ -211,16 +251,18 @@ public class MainActivity extends Activity {
             if (it.isTextOnly) {
                 if (it.linkedAudio != null) {
                     toggle(it.linkedAudio);
+                } else if (it.linkedVideo != null) {
+                    openVideo(it.linkedVideo.path);
+                } else if (it.linkedImage != null) {
+                    openPhoto(it.linkedImage.path);
                 } else {
-                    toast(it.audioRef != null
-                            ? "Аудио не найдено: " + it.audioRef
-                            : "В тексте не указан аудиофайл");
+                    toast(it.mentionsVoice ? "Аудиофайл не найден рядом с текстом" : "В записи нет прикреплённого медиа");
                 }
             } else {
                 toggle(it);
             }
         });
-        TextView empty = tv("Сообщений и текстов не найдено", 16, SUB, false);
+        TextView empty = tv("Сообщений не найдено", 16, SUB, false);
         empty.setGravity(Gravity.CENTER);
         FrameLayout fl = new FrameLayout(this);
         fl.addView(list, new FrameLayout.LayoutParams(
@@ -237,10 +279,19 @@ public class MainActivity extends Activity {
         player.setBackgroundColor(CARD);
         player.setPadding(dp(14), dp(10), dp(14), dp(6));
         player.setVisibility(View.GONE);
+
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
         pTitle = tv("", 15, TXT, true);
         pTitle.setSingleLine(true);
         pTitle.setEllipsize(TextUtils.TruncateAt.END);
-        player.addView(pTitle);
+        topBar.addView(pTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        bClose = tv("✕", 18, SUB, false);
+        bClose.setPadding(dp(10), dp(2), dp(2), dp(2));
+        bClose.setOnClickListener(v -> stopAndHidePlayer());
+        topBar.addView(bClose);
+        player.addView(topBar);
 
         LinearLayout sRow = new LinearLayout(this);
         sRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -325,6 +376,11 @@ public class MainActivity extends Activity {
         releasePlayer();
         scanEx.shutdownNow();
         durEx.shutdownNow();
+        thumbEx.shutdownNow();
+        for (Bitmap bm : thumbCache.values()) {
+            if (bm != null && !bm.isRecycled()) bm.recycle();
+        }
+        thumbCache.clear();
     }
 
     // ---------- access ----------
@@ -371,7 +427,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---------- loading & linking texts with audio ----------
+    // ---------- scanning & linking ----------
 
     void reload() {
         updateBanner();
@@ -383,11 +439,16 @@ public class MainActivity extends Activity {
         final boolean namesOn = sp.getBoolean("names_on", true);
         try {
             scanEx.execute(() -> {
-                final ArrayList<Item> audios = scan();
-                if (namesOn) match(audios);
-                final ArrayList<Item> texts = scanTexts(audios);
+                ArrayList<Item> audios = scanAudioItems();
+                if (namesOn) matchLabels(audios);
 
-                final ArrayList<Item> res = new ArrayList<>(audios.size() + texts.size());
+                ArrayList<MediaEntry> images = new ArrayList<>();
+                ArrayList<MediaEntry> videos = new ArrayList<>();
+                scanVisualMedia(images, videos);
+
+                ArrayList<Item> texts = scanTextItems(audios, images, videos);
+
+                ArrayList<Item> res = new ArrayList<>(audios.size() + texts.size());
                 res.addAll(audios);
                 res.addAll(texts);
                 Collections.sort(res, (a, b) -> Long.compare(b.time, a.time));
@@ -401,7 +462,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    ArrayList<Item> scan() {
+    ArrayList<Item> scanAudioItems() {
         ArrayList<Item> out = new ArrayList<>();
         File base = Environment.getExternalStorageDirectory();
         String[] dirs = {
@@ -416,18 +477,17 @@ public class MainActivity extends Activity {
         };
         for (String d : dirs) {
             File f = new File(base, d);
-            if (f.isDirectory()) walk(f, d.contains("Voice"), out, 0);
+            if (f.isDirectory()) walkAudio(f, d.contains("Voice"), out, 0);
         }
-        Collections.sort(out, (a, b) -> Long.compare(b.time, a.time));
         return out;
     }
 
-    void walk(File dir, boolean voice, ArrayList<Item> out, int depth) {
+    void walkAudio(File dir, boolean voice, ArrayList<Item> out, int depth) {
         File[] fs = dir.listFiles();
         if (fs == null || depth > 4) return;
         for (File f : fs) {
             if (f.isDirectory()) {
-                walk(f, voice, out, depth + 1);
+                walkAudio(f, voice, out, depth + 1);
             } else if (isAudioFile(f.getName())) {
                 Item it = new Item();
                 it.path = f.getAbsolutePath();
@@ -440,6 +500,55 @@ public class MainActivity extends Activity {
         }
     }
 
+    void scanVisualMedia(ArrayList<MediaEntry> images, ArrayList<MediaEntry> videos) {
+        File base = Environment.getExternalStorageDirectory();
+        String[] imgDirs = {
+                "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images",
+                "WhatsApp/Media/WhatsApp Images",
+                "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Images",
+                "WhatsApp Business/Media/WhatsApp Business Images"
+        };
+        String[] vidDirs = {
+                "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video",
+                "WhatsApp/Media/WhatsApp Video",
+                "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Video",
+                "WhatsApp Business/Media/WhatsApp Business Video"
+        };
+        for (String d : imgDirs) {
+            File f = new File(base, d);
+            if (f.isDirectory()) walkVisual(f, true, images, 0);
+        }
+        for (String d : vidDirs) {
+            File f = new File(base, d);
+            if (f.isDirectory()) walkVisual(f, false, videos, 0);
+        }
+    }
+
+    void walkVisual(File dir, boolean isImg, ArrayList<MediaEntry> out, int depth) {
+        File[] fs = dir.listFiles();
+        if (fs == null || depth > 4) return;
+        for (File f : fs) {
+            if (f.isDirectory()) {
+                walkVisual(f, isImg, out, depth + 1);
+            } else {
+                String n = f.getName().toLowerCase(Locale.ROOT);
+                boolean ok = isImg
+                        ? (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp"))
+                        : (n.endsWith(".mp4") || n.endsWith(".mkv") || n.endsWith(".3gp") || n.endsWith(".mov"));
+                if (ok) {
+                    MediaEntry m = new MediaEntry();
+                    m.path = f.getAbsolutePath();
+                    m.time = f.lastModified();
+                    m.len = f.length();
+                    m.sent = m.path.contains("/Sent/");
+                    m.image = isImg;
+                    m.video = !isImg;
+                    out.add(m);
+                }
+            }
+        }
+    }
+
     static boolean isAudioFile(String n) {
         String l = n.toLowerCase(Locale.ROOT);
         return l.endsWith(".opus") || l.endsWith(".ogg") || l.endsWith(".oga") || l.endsWith(".m4a")
@@ -447,7 +556,7 @@ public class MainActivity extends Activity {
                 || l.endsWith(".amr") || l.endsWith(".3gp");
     }
 
-    ArrayList<Item> scanTexts(ArrayList<Item> audios) {
+    ArrayList<Item> scanTextItems(ArrayList<Item> audios, ArrayList<MediaEntry> images, ArrayList<MediaEntry> videos) {
         ArrayList<Item> out = new ArrayList<>();
         File base = Environment.getExternalStorageDirectory();
         File[] textDirs = {
@@ -463,23 +572,144 @@ public class MainActivity extends Activity {
                 String raw = readTextFile(f);
                 if (raw == null || raw.trim().isEmpty()) continue;
 
-                // Если в одном .txt несколько строк/записей, разбиваем по строкам
-                String[] lines = raw.split("\\r?\\n");
-                for (String line : lines) {
-                    String trimmed = line.trim();
-                    if (trimmed.isEmpty()) continue;
-                    Item tItem = new Item();
-                    tItem.isTextOnly = true;
-                    tItem.text = trimmed;
-                    tItem.time = f.lastModified();
-                    tItem.len = trimmed.length();
-                    tItem.audioRef = extractAudioRef(trimmed);
-                    tItem.linkedAudio = findAudioByRef(tItem.audioRef, audios, tItem.time);
-                    out.add(tItem);
+                // Поддержка блоков через пустую строку или отдельных строк
+                String[] chunks = raw.contains("\n\n") ? raw.split("\\r?\\n\\s*\\r?\\n") : raw.split("\\r?\\n");
+                for (String chunk : chunks) {
+                    String clean = chunk.trim();
+                    if (clean.isEmpty()) continue;
+
+                    Item t = new Item();
+                    t.isTextOnly = true;
+                    t.time = f.lastModified();
+                    t.len = clean.length();
+
+                    String[] lines = clean.split("\\r?\\n");
+                    if (lines.length >= 2 && lines[0].length() <= 60 && !lines[0].contains(".")) {
+                        t.sender = lines[0].trim();
+                        t.text = clean.substring(lines[0].length()).trim();
+                    } else {
+                        t.text = clean;
+                    }
+
+                    String fullStr = (t.sender != null ? t.sender + " " : "") + t.text;
+                    t.audioRef = extractMatch(AUDIO_REF_PATTERN, fullStr);
+                    t.mediaRef = extractMatch(MEDIA_REF_PATTERN, fullStr);
+                    t.mentionsVoice = t.audioRef != null || VOICE_HINT_PATTERN.matcher(fullStr).find();
+                    t.mentionsPhoto = (t.mediaRef != null && isImageRef(t.mediaRef)) || PHOTO_HINT_PATTERN.matcher(fullStr).find();
+                    t.mentionsVideo = (t.mediaRef != null && isVideoRef(t.mediaRef)) || VIDEO_HINT_PATTERN.matcher(fullStr).find();
+
+                    if (t.audioRef != null) {
+                        t.linkedAudio = findAudioByName(t.audioRef, audios, t.time);
+                    }
+                    if (t.linkedAudio == null && t.mentionsVoice) {
+                        t.linkedAudio = findAudioByTimeAndSender(audios, t.time, t.sender);
+                    }
+
+                    if (t.mediaRef != null && isImageRef(t.mediaRef)) {
+                        t.linkedImage = findMediaByName(t.mediaRef, images, t.time);
+                    }
+                    if (t.linkedImage == null && t.mentionsPhoto) {
+                        t.linkedImage = findMediaByTime(images, t.time);
+                    }
+
+                    if (t.mediaRef != null && isVideoRef(t.mediaRef)) {
+                        t.linkedVideo = findMediaByName(t.mediaRef, videos, t.time);
+                    }
+                    if (t.linkedVideo == null && t.mentionsVideo) {
+                        t.linkedVideo = findMediaByTime(videos, t.time);
+                    }
+
+                    out.add(t);
                 }
             }
         }
         return out;
+    }
+
+    static boolean isImageRef(String ref) {
+        String l = ref.toLowerCase(Locale.ROOT);
+        return l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp");
+    }
+
+    static boolean isVideoRef(String ref) {
+        String l = ref.toLowerCase(Locale.ROOT);
+        return l.endsWith(".mp4") || l.endsWith(".mkv") || l.endsWith(".3gp") || l.endsWith(".mov");
+    }
+
+    static String extractMatch(Pattern p, String s) {
+        if (TextUtils.isEmpty(s)) return null;
+        Matcher m = p.matcher(s);
+        if (m.find()) {
+            String raw = m.group(1).trim();
+            int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+            return slash >= 0 ? raw.substring(slash + 1) : raw;
+        }
+        return null;
+    }
+
+    static Item findAudioByName(String ref, ArrayList<Item> audios, long hintTime) {
+        String target = ref.toLowerCase(Locale.ROOT);
+        Item best = null;
+        long bestDiff = Long.MAX_VALUE;
+        for (Item a : audios) {
+            if (a.path == null) continue;
+            String n = new File(a.path).getName().toLowerCase(Locale.ROOT);
+            if (n.equals(target) || n.contains(target) || target.contains(n)) {
+                long d = Math.abs(a.time - hintTime);
+                if (best == null || d < bestDiff) {
+                    best = a;
+                    bestDiff = d;
+                }
+            }
+        }
+        return best;
+    }
+
+    static Item findAudioByTimeAndSender(ArrayList<Item> audios, long hintTime, String sender) {
+        Item best = null;
+        long bestDiff = 180000; // 3 минуты
+        for (Item a : audios) {
+            if (a.path == null) continue;
+            long d = Math.abs(a.time - hintTime);
+            if (sender != null && a.label != null && a.label.toLowerCase(Locale.ROOT).contains(sender.toLowerCase(Locale.ROOT))) {
+                d = d / 2;
+            }
+            if (d < bestDiff) {
+                bestDiff = d;
+                best = a;
+            }
+        }
+        return best;
+    }
+
+    static MediaEntry findMediaByName(String ref, ArrayList<MediaEntry> list, long hintTime) {
+        String target = ref.toLowerCase(Locale.ROOT);
+        MediaEntry best = null;
+        long bestDiff = Long.MAX_VALUE;
+        for (MediaEntry m : list) {
+            String n = new File(m.path).getName().toLowerCase(Locale.ROOT);
+            if (n.equals(target) || n.contains(target) || target.contains(n)) {
+                long d = Math.abs(m.time - hintTime);
+                if (best == null || d < bestDiff) {
+                    best = m;
+                    bestDiff = d;
+                }
+            }
+        }
+        return best;
+    }
+
+    static MediaEntry findMediaByTime(ArrayList<MediaEntry> list, long hintTime) {
+        MediaEntry best = null;
+        long bestDiff = 180000;
+        for (MediaEntry m : list) {
+            long d = Math.abs(m.time - hintTime);
+            if (d < bestDiff) {
+                bestDiff = d;
+                best = m;
+            }
+        }
+        return best;
     }
 
     static String readTextFile(File f) {
@@ -496,37 +726,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    static String extractAudioRef(String text) {
-        if (TextUtils.isEmpty(text)) return null;
-        Matcher m = AUDIO_REF_PATTERN.matcher(text);
-        if (m.find()) {
-            String raw = m.group(1).trim();
-            int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
-            return slash >= 0 ? raw.substring(slash + 1) : raw;
-        }
-        return null;
-    }
-
-    static Item findAudioByRef(String ref, ArrayList<Item> audios, long hintTime) {
-        if (TextUtils.isEmpty(ref) || audios == null || audios.isEmpty()) return null;
-        String target = ref.toLowerCase(Locale.ROOT);
-        Item best = null;
-        long bestDiff = Long.MAX_VALUE;
-        for (Item a : audios) {
-            if (a.path == null) continue;
-            String name = new File(a.path).getName().toLowerCase(Locale.ROOT);
-            if (name.equals(target) || name.contains(target) || target.contains(name)) {
-                long diff = Math.abs(a.time - hintTime);
-                if (best == null || diff < bestDiff) {
-                    best = a;
-                    bestDiff = diff;
-                }
-            }
-        }
-        return best;
-    }
-
-    void match(ArrayList<Item> items) {
+    void matchLabels(ArrayList<Item> items) {
         ArrayList<Store.Rec> recs = Store.load(this);
         if (recs.isEmpty()) return;
         boolean[] used = new boolean[recs.size()];
@@ -567,6 +767,98 @@ public class MainActivity extends Activity {
         adapter.notifyDataSetChanged();
     }
 
+    // ---------- thumbnails & viewers ----------
+
+    void loadThumb(final String path, final boolean isVideo, final ImageView target) {
+        if (path == null) {
+            target.setImageBitmap(null);
+            return;
+        }
+        Bitmap cached = thumbCache.get(path);
+        if (cached != null && !cached.isRecycled()) {
+            target.setImageBitmap(cached);
+            return;
+        }
+        target.setImageBitmap(null);
+        if (thumbPending.contains(path)) return;
+        thumbPending.add(path);
+
+        thumbEx.execute(() -> {
+            Bitmap bm = null;
+            try {
+                if (isVideo) {
+                    MediaMetadataRetriever r = new MediaMetadataRetriever();
+                    try {
+                        r.setDataSource(path);
+                        bm = r.getFrameAtTime(1000000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        if (bm == null) bm = r.getFrameAtTime();
+                    } finally {
+                        try {
+                            r.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                } else {
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(path, opts);
+                    int sample = 1;
+                    int maxSide = Math.max(opts.outWidth, opts.outHeight);
+                    while (maxSide / sample > 360) sample *= 2;
+                    opts.inJustDecodeBounds = false;
+                    opts.inSampleSize = sample;
+                    bm = BitmapFactory.decodeFile(path, opts);
+                }
+            } catch (Exception ignored) {
+            }
+
+            final Bitmap finalBm = bm;
+            h.post(() -> {
+                thumbPending.remove(path);
+                if (finalBm != null) {
+                    thumbCache.put(path, finalBm);
+                    adapter.notifyDataSetChanged();
+                }
+            });
+        });
+    }
+
+    void openPhoto(String path) {
+        if (path == null) return;
+        Bitmap bm = BitmapFactory.decodeFile(path);
+        if (bm == null) {
+            toast("Не удалось открыть фото");
+            return;
+        }
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(bm);
+        iv.setAdjustViewBounds(true);
+        iv.setBackgroundColor(Color.BLACK);
+        iv.setPadding(dp(8), dp(8), dp(8), dp(8));
+        new AlertDialog.Builder(this)
+                .setTitle(new File(path).getName())
+                .setView(iv)
+                .setPositiveButton("Закрыть", null)
+                .setNeutralButton("В галерее", (d, w) -> openExternal(path, "image/*"))
+                .show();
+    }
+
+    void openVideo(String path) {
+        if (path == null) return;
+        openExternal(path, "video/*");
+    }
+
+    void openExternal(String path, String mime) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(Uri.fromFile(new File(path)), mime);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Exception e) {
+            toast("Нет приложения для открытия файла");
+        }
+    }
+
     // ---------- formatting ----------
 
     static boolean sameDay(Calendar a, Calendar b) {
@@ -597,6 +889,7 @@ public class MainActivity extends Activity {
 
     String titleOf(Item it) {
         if (it.isTextOnly) {
+            if (it.sender != null && !it.sender.isEmpty()) return it.sender;
             return it.text != null ? it.text : "Текст";
         }
         if (it.sent) return "Вы";
@@ -605,6 +898,7 @@ public class MainActivity extends Activity {
     }
 
     String durText(Item it) {
+        if (it == null || it.path == null) return "—";
         long d = durp.getLong(it.key(), -2);
         if (d == -2) {
             requestDur(it);
@@ -614,7 +908,7 @@ public class MainActivity extends Activity {
     }
 
     void requestDur(final Item it) {
-        if (it.path == null) return;
+        if (it == null || it.path == null) return;
         final String k = it.key();
         if (pending.contains(k)) return;
         pending.add(k);
@@ -705,7 +999,8 @@ public class MainActivity extends Activity {
             applySpeed();
             seek.setMax(m.getDuration());
             seek.setProgress(0);
-            pTitle.setText(titleOf(it) + "  ·  " + timeFmt(it.time));
+            String who = it.label != null ? it.label : (it.sent ? "Вы" : (it.voice ? "Голосовое сообщение" : "Аудиофайл"));
+            pTitle.setText(who + "  ·  " + timeFmt(it.time));
             player.setVisibility(View.VISIBLE);
             updatePlayBtn();
             h.removeCallbacks(tick);
@@ -723,6 +1018,13 @@ public class MainActivity extends Activity {
             cur = null;
             adapter.notifyDataSetChanged();
         }
+    }
+
+    void stopAndHidePlayer() {
+        releasePlayer();
+        cur = null;
+        player.setVisibility(View.GONE);
+        adapter.notifyDataSetChanged();
     }
 
     void releasePlayer() {
@@ -785,7 +1087,7 @@ public class MainActivity extends Activity {
     }
 
     void markPlayed(Item it) {
-        if (it.path != null && played.add(it.path)) {
+        if (it != null && it.path != null && played.add(it.path)) {
             sp.edit().putStringSet("played", new HashSet<>(played)).apply();
         }
     }
@@ -807,16 +1109,10 @@ public class MainActivity extends Activity {
         });
         l.addView(swNames);
 
-        TextView hint = tv("Имена берутся из уведомлений WhatsApp. Работает только для сообщений, "
-                + "которые пришли, пока доступ к уведомлениям был включён и нужный чат не был открыт. "
-                + "Если несколько человек написали в одну минуту, имя может перепутаться.", 13, SUB, false);
+        TextView hint = tv("Тексты читаются из папок Download/WaVoiceTexts и WaVoice/Texts. "
+                + "Кнопка ▶ в тексте включает связанное аудио (по имени файла или времени), "
+                + "а миниатюра открывает фото или видео.", 13, SUB, false);
         l.addView(hint);
-
-        TextView textHint = tv("Текстовые файлы (.txt) читаются из папок Download/WaVoiceTexts и WaVoice/Texts. "
-                + "Если в тексте указано имя аудиофайла (например, .opus, .m4a, .mp3, .ogg, .wav), "
-                + "кнопка запускает его в плеере.", 13, SUB, false);
-        textHint.setPadding(0, dp(8), 0, dp(4));
-        l.addView(textHint);
 
         TextView status = tv(listenerOn() ? "Доступ к уведомлениям: включён"
                 : "Доступ к уведомлениям: выключен", 14, TXT, true);
@@ -828,10 +1124,6 @@ public class MainActivity extends Activity {
         bAcc.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
         l.addView(bAcc);
 
-        TextView hint2 = tv("Если переключатель серый: Настройки телефона → Приложения → Голосовые WA → "
-                + "⋮ (три точки) → «Разрешить ограниченные настройки».", 13, SUB, false);
-        l.addView(hint2);
-
         Switch swAuto = new Switch(this);
         swAuto.setText("Автоматически включать следующее (более новое)");
         swAuto.setChecked(sp.getBoolean("auto_next", true));
@@ -839,15 +1131,6 @@ public class MainActivity extends Activity {
         swAuto.setOnCheckedChangeListener((CompoundButton b, boolean on) ->
                 sp.edit().putBoolean("auto_next", on).apply());
         l.addView(swAuto);
-
-        Button bClear = new Button(this);
-        bClear.setText("Очистить сохранённые имена");
-        bClear.setOnClickListener(v -> {
-            sp.edit().remove("names").apply();
-            toast("Имена очищены");
-            reload();
-        });
-        l.addView(bClear);
 
         Button bUnplayed = new Button(this);
         bUnplayed.setText("Сбросить отметки «прослушано»");
@@ -915,12 +1198,14 @@ public class MainActivity extends Activity {
                 t.setText((String) o);
                 return t;
             }
+
             VH vh;
             if (cv == null) {
                 LinearLayout r = new LinearLayout(MainActivity.this);
                 r.setGravity(Gravity.CENTER_VERTICAL);
                 r.setPadding(dp(14), dp(10), dp(14), dp(10));
                 vh = new VH();
+
                 vh.icon = tv("▶", 15, 0xFF111111, true);
                 vh.icon.setGravity(Gravity.CENTER);
                 GradientDrawable g = new GradientDrawable();
@@ -928,18 +1213,61 @@ public class MainActivity extends Activity {
                 g.setColor(ACC);
                 vh.icon.setBackground(g);
                 r.addView(vh.icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
                 LinearLayout col = new LinearLayout(MainActivity.this);
                 col.setOrientation(LinearLayout.VERTICAL);
-                vh.name = tv("", 16, TXT, false);
+
+                vh.name = tv("", 15, ACC, true);
                 vh.name.setSingleLine(true);
                 vh.name.setEllipsize(TextUtils.TruncateAt.END);
-                vh.sub = tv("", 13, SUB, false);
                 col.addView(vh.name);
+
+                vh.bodyRow = new LinearLayout(MainActivity.this);
+                vh.bodyRow.setOrientation(LinearLayout.VERTICAL);
+                vh.body = tv("", 15, TXT, false);
+                vh.body.setMaxLines(4);
+                vh.body.setEllipsize(TextUtils.TruncateAt.END);
+                vh.bodyRow.addView(vh.body);
+
+                vh.thumbBox = new FrameLayout(MainActivity.this);
+                vh.thumbBox.setVisibility(View.GONE);
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(140), dp(84));
+                tlp.topMargin = dp(6);
+                vh.thumbBox.setLayoutParams(tlp);
+
+                vh.thumb = new ImageView(MainActivity.this);
+                vh.thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                vh.thumb.setBackgroundColor(CARD);
+                vh.thumbBox.addView(vh.thumb, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                vh.mediaBadge = tv("", 11, TXT, true);
+                vh.mediaBadge.setBackgroundColor(0xAA000000);
+                vh.mediaBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM | Gravity.START);
+                blp.leftMargin = dp(6);
+                blp.bottomMargin = dp(6);
+                vh.thumbBox.addView(vh.mediaBadge, blp);
+
+                vh.bodyRow.addView(vh.thumbBox);
+                col.addView(vh.bodyRow);
+
+                vh.sub = tv("", 12, SUB, false);
+                vh.sub.setPadding(0, dp(2), 0, 0);
                 col.addView(vh.sub);
+
                 LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                cp.leftMargin = dp(14);
+                cp.leftMargin = dp(12);
                 r.addView(col, cp);
+
+                vh.playBtn = tv("▶", 18, ACC, true);
+                vh.playBtn.setPadding(dp(10), dp(8), dp(4), dp(8));
+                vh.playBtn.setVisibility(View.GONE);
+                r.addView(vh.playBtn);
+
                 r.setTag(vh);
                 cv = r;
             } else {
@@ -950,25 +1278,68 @@ public class MainActivity extends Activity {
             if (it.isTextOnly) {
                 boolean hasAudio = it.linkedAudio != null;
                 boolean isAudioCur = hasAudio && it.linkedAudio == cur;
-                vh.icon.setText(hasAudio ? (isAudioCur && isPlayingNow() ? "❚❚" : "▶") : "TXT");
-                vh.name.setText(it.text);
-                vh.name.setTextColor(TXT);
-                vh.name.setTypeface(hasAudio && played.contains(it.linkedAudio.path)
-                        ? Typeface.DEFAULT : Typeface.DEFAULT_BOLD);
-                String audioPart;
-                if (hasAudio) {
-                    audioPart = "Аудио: " + new File(it.linkedAudio.path).getName() + " · " + durText(it.linkedAudio);
-                } else if (it.audioRef != null) {
-                    audioPart = "Аудио не найдено (" + it.audioRef + ")";
+
+                vh.icon.setText(hasAudio ? (isAudioCur && isPlayingNow() ? "❚❚" : "▶") : "T");
+                vh.name.setText(it.sender != null ? it.sender : "Текст");
+                vh.name.setTextColor(ACC);
+
+                vh.body.setVisibility(View.VISIBLE);
+                vh.body.setText(it.text);
+
+                // Кнопка прослушивания внутри текстовой записи
+                if (hasAudio || it.mentionsVoice) {
+                    vh.playBtn.setVisibility(View.VISIBLE);
+                    vh.playBtn.setText(isAudioCur && isPlayingNow() ? "❚❚" : "▶");
+                    vh.playBtn.setTextColor(hasAudio ? ACC : SUB);
+                    vh.playBtn.setOnClickListener(v -> {
+                        if (hasAudio) toggle(it.linkedAudio);
+                        else toast("Аудиофайл не найден рядом с текстом");
+                    });
                 } else {
-                    audioPart = "Без аудио";
+                    vh.playBtn.setVisibility(View.GONE);
+                    vh.playBtn.setOnClickListener(null);
                 }
-                vh.sub.setText(timeFmt(it.time) + " · " + audioPart);
+
+                // Предпросмотр фото или видео
+                if (it.linkedVideo != null) {
+                    vh.thumbBox.setVisibility(View.VISIBLE);
+                    vh.mediaBadge.setText("▶ ВИДЕО");
+                    loadThumb(it.linkedVideo.path, true, vh.thumb);
+                    vh.thumbBox.setOnClickListener(v -> openVideo(it.linkedVideo.path));
+                } else if (it.linkedImage != null) {
+                    vh.thumbBox.setVisibility(View.VISIBLE);
+                    vh.mediaBadge.setText("ФОТО");
+                    loadThumb(it.linkedImage.path, false, vh.thumb);
+                    vh.thumbBox.setOnClickListener(v -> openPhoto(it.linkedImage.path));
+                } else {
+                    vh.thumbBox.setVisibility(View.GONE);
+                    vh.thumb.setImageBitmap(null);
+                    vh.thumbBox.setOnClickListener(null);
+                }
+
+                StringBuilder info = new StringBuilder(timeFmt(it.time));
+                if (hasAudio) {
+                    info.append(" · Аудио ").append(durText(it.linkedAudio));
+                } else if (it.mentionsVoice) {
+                    info.append(" · Аудио не найдено");
+                }
+                if (it.linkedVideo != null) {
+                    info.append(" · Видео");
+                } else if (it.linkedImage != null) {
+                    info.append(" · Фото");
+                }
+                vh.sub.setText(info.toString());
                 cv.setBackgroundColor(isAudioCur ? CARD : 0x00000000);
                 return cv;
             }
 
+            // Обычный аудио/голосовой элемент
             boolean isCur = it == cur;
+            vh.playBtn.setVisibility(View.GONE);
+            vh.thumbBox.setVisibility(View.GONE);
+            vh.thumb.setImageBitmap(null);
+            vh.body.setVisibility(View.GONE);
+
             vh.icon.setText(isCur && isPlayingNow() ? "❚❚" : "▶");
             vh.name.setText(titleOf(it));
             vh.name.setTextColor(it.label != null || it.sent ? TXT : 0xFFB0B0B0);
