@@ -8,12 +8,13 @@ import android.service.notification.StatusBarNotification;
 
 public class NameListener extends NotificationListenerService {
 
-    static boolean isAudio(String s) {
-        if (s == null || s.length() > 60) return false;
-        String l = s.toLowerCase();
-        return s.contains("\uD83C\uDFA4") || s.contains("\uD83C\uDFA7") || s.contains("\uD83C\uDFB5")
-                || l.contains("голосов") || l.contains("voice message")
-                || l.contains("аудио") || l.contains("audio");
+    static boolean isIgnoredSummary(String s) {
+        if (s == null) return true;
+        String t = s.trim();
+        if (t.isEmpty()) return true;
+        String l = t.toLowerCase();
+        return l.contains("новых сообщений") || l.contains("новое сообщение")
+                || l.contains("new messages") || l.contains("checking for new messages");
     }
 
     @Override
@@ -38,17 +39,17 @@ public class NameListener extends NotificationListenerService {
                     if (!(m instanceof Bundle)) continue;
                     Bundle b = (Bundle) m;
                     CharSequence text = b.getCharSequence("text");
-                    if (text == null || !isAudio(text.toString())) continue;
+                    if (text == null || isIgnoredSummary(text.toString())) continue;
                     long t = b.getLong("time", sbn.getPostTime());
                     CharSequence s = b.getCharSequence("sender");
                     String name = (s == null || s.length() == 0) ? chat : s.toString();
-                    Store.add(this, t, name, chat);
+                    Store.add(this, t, name, chat, text.toString());
                 }
             }
             if (!handled) {
                 CharSequence text = e.getCharSequence(Notification.EXTRA_TEXT);
-                if (text != null && isAudio(text.toString())) {
-                    Store.add(this, sbn.getPostTime(), chat, chat);
+                if (text != null && !isIgnoredSummary(text.toString())) {
+                    Store.add(this, sbn.getPostTime(), chat, chat, text.toString());
                 }
             }
         } catch (Exception ignored) {
