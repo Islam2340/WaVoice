@@ -9,7 +9,7 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="Голосовые WA"
+        android:label="WaSpy"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
         <activity
@@ -24,7 +24,7 @@
         <service
             android:name=".NameListener"
             android:exported="true"
-            android:label="Голосовые WA"
+            android:label="WaSpy"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
