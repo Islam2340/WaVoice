@@ -3,6 +3,8 @@ package com.wavoice.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -10,8 +12,12 @@ import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.PointF;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaMetadataRetriever;
@@ -24,7 +30,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
@@ -70,22 +79,26 @@ public class MainActivity extends Activity {
             Pattern.CASE_INSENSITIVE
     );
     static final Pattern VOICE_HINT_PATTERN = Pattern.compile(
-            "(голосово[е|й|м]|аудио|voice|ptt|audio)",
+            "(голосово[е|й|м]|аудио|voice|ptt|audio|\\uD83C\\uDFA4|\\uD83C\\uDFA7|\\uD83C\\uDFB5)",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
     );
     static final Pattern PHOTO_HINT_PATTERN = Pattern.compile(
-            "(фото|изображен|картинк|photo|image|img|отправлено фото)",
+            "(фото|изображен|картинк|photo|image|img|отправлено фото|\\uD83D\\uDCF7)",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
     );
     static final Pattern VIDEO_HINT_PATTERN = Pattern.compile(
-            "(видео|video|vid)",
+            "(видео|video|vid|\\uD83C\\uDFA5)",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
+    );
+    static final Pattern STICKER_HINT_PATTERN = Pattern.compile(
+            "(стикер|sticker|\\uD83D\\uDC9F)",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
     );
 
     static class MediaEntry {
         String path;
         long time, len;
-        boolean sent, image, video;
+        boolean sent, image, video, sticker;
     }
 
     static class Item {
@@ -97,7 +110,8 @@ public class MainActivity extends Activity {
         Item linkedAudio;
         MediaEntry linkedImage;
         MediaEntry linkedVideo;
-        boolean mentionsVoice, mentionsPhoto, mentionsVideo;
+        MediaEntry linkedSticker;
+        boolean mentionsVoice, mentionsPhoto, mentionsVideo, mentionsSticker;
         long time, len;
         boolean voice, sent, isTextOnly;
         String label;
@@ -113,6 +127,131 @@ public class MainActivity extends Activity {
         ImageView thumb;
         FrameLayout thumbBox;
         LinearLayout bodyRow;
+    }
+
+    static class ZoomImageView extends ImageView {
+        private final Matrix matrix = new Matrix();
+        private final float[] values = new float[9];
+        private final ScaleGestureDetector scaleDetector;
+        private final GestureDetector gestureDetector;
+        private final PointF last = new PointF();
+        private float baseScale = 1f;
+        private boolean isDragging = false;
+        private boolean initialized = false;
+
+        ZoomImageView(Context context) {
+            super(context);
+            setScaleType(ScaleType.MATRIX);
+            scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override
+                public boolean onScale(ScaleGestureDetector detector) {
+                    float factor = detector.getScaleFactor();
+                    float curr = getCurrentScale();
+                    float target = curr * factor;
+                    float min = baseScale;
+                    float max = baseScale * 5f;
+                    if (target < min) factor = min / curr;
+                    else if (target > max) factor = max / curr;
+                    matrix.postScale(factor, factor, detector.getFocusX(), detector.getFocusY());
+                    fixBounds();
+                    setImageMatrix(matrix);
+                    return true;
+                }
+            });
+            gestureDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+                @Override
+                public boolean onDoubleTap(MotionEvent e) {
+                    if (getCurrentScale() > baseScale * 1.2f) {
+                        fitToScreen();
+                    } else {
+                        matrix.postScale(2.5f, 2.5f, e.getX(), e.getY());
+                        fixBounds();
+                        setImageMatrix(matrix);
+                    }
+                    return true;
+                }
+            });
+        }
+
+        private float getCurrentScale() {
+            matrix.getValues(values);
+            return values[Matrix.MSCALE_X];
+        }
+
+        @Override
+        public void setImageBitmap(Bitmap bm) {
+            super.setImageBitmap(bm);
+            initialized = false;
+            fitToScreen();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            initialized = false;
+            fitToScreen();
+        }
+
+        private void fitToScreen() {
+            Drawable d = getDrawable();
+            int vw = getWidth(), vh = getHeight();
+            if (d == null || vw <= 0 || vh <= 0) return;
+            int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+            if (dw <= 0 || dh <= 0) return;
+            matrix.reset();
+            RectF src = new RectF(0, 0, dw, dh);
+            RectF dst = new RectF(0, 0, vw, vh);
+            matrix.setRectToRect(src, dst, Matrix.ScaleToFit.CENTER);
+            baseScale = getCurrentScale();
+            setImageMatrix(matrix);
+            initialized = true;
+        }
+
+        private void fixBounds() {
+            Drawable d = getDrawable();
+            if (d == null) return;
+            RectF r = new RectF(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+            matrix.mapRect(r);
+            float vw = getWidth(), vh = getHeight();
+            float dx = 0, dy = 0;
+            if (r.width() <= vw) dx = (vw - r.width()) / 2f - r.left;
+            else if (r.left > 0) dx = -r.left;
+            else if (r.right < vw) dx = vw - r.right;
+
+            if (r.height() <= vh) dy = (vh - r.height()) / 2f - r.top;
+            else if (r.top > 0) dy = -r.top;
+            else if (r.bottom < vh) dy = vh - r.bottom;
+
+            if (dx != 0 || dy != 0) matrix.postTranslate(dx, dy);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (!initialized) fitToScreen();
+            scaleDetector.onTouchEvent(event);
+            gestureDetector.onTouchEvent(event);
+            PointF curr = new PointF(event.getX(), event.getY());
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    last.set(curr);
+                    isDragging = true;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (isDragging && !scaleDetector.isInProgress() && getCurrentScale() > baseScale * 1.02f) {
+                        matrix.postTranslate(curr.x - last.x, curr.y - last.y);
+                        fixBounds();
+                        setImageMatrix(matrix);
+                        last.set(curr);
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_POINTER_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    isDragging = false;
+                    break;
+            }
+            return true;
+        }
     }
 
     SharedPreferences sp, durp;
@@ -189,7 +328,7 @@ public class MainActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(dp(16), dp(12), dp(4), dp(4));
-        head.addView(tv("Голосовые WhatsApp", 20, TXT, true),
+        head.addView(tv("WaSpy", 20, TXT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView bRefresh = tv("↻", 24, TXT, false);
         bRefresh.setPadding(dp(14), dp(6), dp(14), dp(6));
@@ -252,6 +391,8 @@ public class MainActivity extends Activity {
                     openVideo(it.linkedVideo.path);
                 } else if (it.linkedImage != null) {
                     openPhoto(it.linkedImage.path);
+                } else if (it.linkedSticker != null) {
+                    openPhoto(it.linkedSticker.path);
                 } else {
                     toast(it.mentionsVoice ? "Аудиофайл не найден рядом с текстом" : "В записи нет прикреплённого медиа");
                 }
@@ -443,9 +584,10 @@ public class MainActivity extends Activity {
 
                 ArrayList<MediaEntry> images = new ArrayList<>();
                 ArrayList<MediaEntry> videos = new ArrayList<>();
-                scanVisualMedia(images, videos);
+                ArrayList<MediaEntry> stickers = new ArrayList<>();
+                scanVisualMedia(images, videos, stickers);
 
-                ArrayList<Item> texts = buildTextItemsFromStore(recs, audios, images, videos);
+                ArrayList<Item> texts = buildTextItemsFromStore(recs, audios, images, videos, stickers);
 
                 ArrayList<Item> res = new ArrayList<>(audios.size() + texts.size());
                 res.addAll(audios);
@@ -481,7 +623,8 @@ public class MainActivity extends Activity {
             ArrayList<Store.Rec> recs,
             ArrayList<Item> audios,
             ArrayList<MediaEntry> images,
-            ArrayList<MediaEntry> videos
+            ArrayList<MediaEntry> videos,
+            ArrayList<MediaEntry> stickers
     ) {
         ArrayList<Item> out = new ArrayList<>();
         if (recs == null || recs.isEmpty()) return out;
@@ -505,6 +648,7 @@ public class MainActivity extends Activity {
             t.mentionsVoice = t.audioRef != null || VOICE_HINT_PATTERN.matcher(fullStr).find();
             t.mentionsPhoto = (t.mediaRef != null && isImageRef(t.mediaRef)) || PHOTO_HINT_PATTERN.matcher(fullStr).find();
             t.mentionsVideo = (t.mediaRef != null && isVideoRef(t.mediaRef)) || VIDEO_HINT_PATTERN.matcher(fullStr).find();
+            t.mentionsSticker = STICKER_HINT_PATTERN.matcher(fullStr).find();
 
             if (t.audioRef != null) {
                 t.linkedAudio = findAudioByName(t.audioRef, audios, t.time);
@@ -525,6 +669,10 @@ public class MainActivity extends Activity {
             }
             if (t.linkedVideo == null && t.mentionsVideo) {
                 t.linkedVideo = findMediaByTime(videos, t.time);
+            }
+
+            if (t.mentionsSticker) {
+                t.linkedSticker = findMediaByTime(stickers, t.time);
             }
 
             out.add(t);
@@ -570,7 +718,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    void scanVisualMedia(ArrayList<MediaEntry> images, ArrayList<MediaEntry> videos) {
+    void scanVisualMedia(ArrayList<MediaEntry> images, ArrayList<MediaEntry> videos, ArrayList<MediaEntry> stickers) {
         File base = Environment.getExternalStorageDirectory();
         String[] imgDirs = {
                 "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images",
@@ -584,35 +732,52 @@ public class MainActivity extends Activity {
                 "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Video",
                 "WhatsApp Business/Media/WhatsApp Business Video"
         };
+        String[] stickerDirs = {
+                "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Stickers",
+                "WhatsApp/Media/WhatsApp Stickers",
+                "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/WhatsApp Business Stickers",
+                "WhatsApp Business/Media/WhatsApp Business Stickers"
+        };
         for (String d : imgDirs) {
             File f = new File(base, d);
-            if (f.isDirectory()) walkVisual(f, true, images, 0);
+            if (f.isDirectory()) walkVisual(f, 0, images, 0);
         }
         for (String d : vidDirs) {
             File f = new File(base, d);
-            if (f.isDirectory()) walkVisual(f, false, videos, 0);
+            if (f.isDirectory()) walkVisual(f, 1, videos, 0);
+        }
+        for (String d : stickerDirs) {
+            File f = new File(base, d);
+            if (f.isDirectory()) walkVisual(f, 2, stickers, 0);
         }
     }
 
-    void walkVisual(File dir, boolean isImg, ArrayList<MediaEntry> out, int depth) {
+    // type: 0 = image, 1 = video, 2 = sticker
+    void walkVisual(File dir, int type, ArrayList<MediaEntry> out, int depth) {
         File[] fs = dir.listFiles();
         if (fs == null || depth > 4) return;
         for (File f : fs) {
             if (f.isDirectory()) {
-                walkVisual(f, isImg, out, depth + 1);
+                walkVisual(f, type, out, depth + 1);
             } else {
                 String n = f.getName().toLowerCase(Locale.ROOT);
-                boolean ok = isImg
-                        ? (n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp"))
-                        : (n.endsWith(".mp4") || n.endsWith(".mkv") || n.endsWith(".3gp") || n.endsWith(".mov"));
+                boolean ok;
+                if (type == 0) {
+                    ok = n.endsWith(".jpg") || n.endsWith(".jpeg") || n.endsWith(".png") || n.endsWith(".webp");
+                } else if (type == 1) {
+                    ok = n.endsWith(".mp4") || n.endsWith(".mkv") || n.endsWith(".3gp") || n.endsWith(".mov");
+                } else {
+                    ok = n.endsWith(".webp") || n.endsWith(".png");
+                }
                 if (ok) {
                     MediaEntry m = new MediaEntry();
                     m.path = f.getAbsolutePath();
                     m.time = f.lastModified();
                     m.len = f.length();
                     m.sent = m.path.contains("/Sent/");
-                    m.image = isImg;
-                    m.video = !isImg;
+                    m.image = (type == 0);
+                    m.video = (type == 1);
+                    m.sticker = (type == 2);
                     out.add(m);
                 }
             }
@@ -812,20 +977,44 @@ public class MainActivity extends Activity {
         if (path == null) return;
         Bitmap bm = BitmapFactory.decodeFile(path);
         if (bm == null) {
-            toast("Не удалось открыть фото");
+            toast("Не удалось открыть изображение");
             return;
         }
-        ImageView iv = new ImageView(this);
+        Dialog dialog = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(Color.BLACK);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xCC111111);
+        bar.setPadding(dp(12), dp(10), dp(8), dp(10));
+
+        TextView title = tv(new File(path).getName(), 14, TXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView bExt = tv("В галерее", 14, ACC, true);
+        bExt.setPadding(dp(12), dp(6), dp(12), dp(6));
+        bExt.setOnClickListener(v -> openExternal(path, "image/*"));
+        bar.addView(bExt);
+
+        TextView bCloseDlg = tv("✕", 20, TXT, true);
+        bCloseDlg.setPadding(dp(12), dp(4), dp(12), dp(4));
+        bCloseDlg.setOnClickListener(v -> dialog.dismiss());
+        bar.addView(bCloseDlg);
+
+        wrap.addView(bar);
+
+        ZoomImageView iv = new ZoomImageView(this);
         iv.setImageBitmap(bm);
-        iv.setAdjustViewBounds(true);
         iv.setBackgroundColor(Color.BLACK);
-        iv.setPadding(dp(8), dp(8), dp(8), dp(8));
-        new AlertDialog.Builder(this)
-                .setTitle(new File(path).getName())
-                .setView(iv)
-                .setPositiveButton("Закрыть", null)
-                .setNeutralButton("В галерее", (d, w) -> openExternal(path, "image/*"))
-                .show();
+        wrap.addView(iv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        dialog.setContentView(wrap);
+        dialog.show();
     }
 
     void openVideo(String path) {
@@ -1096,7 +1285,7 @@ public class MainActivity extends Activity {
 
         TextView hint = tv("Записи берутся из Store (уведомления WhatsApp). "
                 + "Кнопка ▶ в карточке запускает связанное аудио (по имени файла или времени), "
-                + "а миниатюра открывает фото или видео.", 13, SUB, false);
+                + "а миниатюра открывает фото, стикер или видео.", 13, SUB, false);
         l.addView(hint);
 
         TextView status = tv(listenerOn() ? "Доступ к уведомлениям: включён"
@@ -1286,14 +1475,22 @@ public class MainActivity extends Activity {
 
                 if (it.linkedVideo != null) {
                     vh.thumbBox.setVisibility(View.VISIBLE);
+                    vh.thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     vh.mediaBadge.setText("▶ ВИДЕО");
                     loadThumb(it.linkedVideo.path, true, vh.thumb);
                     vh.thumbBox.setOnClickListener(v -> openVideo(it.linkedVideo.path));
                 } else if (it.linkedImage != null) {
                     vh.thumbBox.setVisibility(View.VISIBLE);
+                    vh.thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
                     vh.mediaBadge.setText("ФОТО");
                     loadThumb(it.linkedImage.path, false, vh.thumb);
                     vh.thumbBox.setOnClickListener(v -> openPhoto(it.linkedImage.path));
+                } else if (it.linkedSticker != null) {
+                    vh.thumbBox.setVisibility(View.VISIBLE);
+                    vh.thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    vh.mediaBadge.setText("СТИКЕР");
+                    loadThumb(it.linkedSticker.path, false, vh.thumb);
+                    vh.thumbBox.setOnClickListener(v -> openPhoto(it.linkedSticker.path));
                 } else {
                     vh.thumbBox.setVisibility(View.GONE);
                     vh.thumb.setImageBitmap(null);
@@ -1310,6 +1507,8 @@ public class MainActivity extends Activity {
                     info.append(" · Видео");
                 } else if (it.linkedImage != null) {
                     info.append(" · Фото");
+                } else if (it.linkedSticker != null) {
+                    info.append(" · Стикер");
                 }
                 vh.sub.setText(info.toString());
                 cv.setBackgroundColor(isAudioCur ? CARD : 0x00000000);
