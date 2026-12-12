@@ -1,13 +1,17 @@
 package com.wavoice.app;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.PointF;
+import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.media.MediaPlayer;
@@ -18,6 +22,7 @@ import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -38,6 +43,155 @@ public class ViewerActivity extends Activity {
     static final float[] SPEEDS = {1f, 1.25f, 1.5f, 2f};
     static final String[] SPEED_NAMES = {"1x", "1.25x", "1.5x", "2x"};
 
+    static final class ZoomImageView extends ImageView {
+        private final Matrix matrix = new Matrix();
+        private final float[] values = new float[9];
+        private final ScaleGestureDetector scaleDetector;
+        private final PointF last = new PointF();
+        private float baseScale = 1f;
+        private boolean isDragging = false;
+        private boolean initialized = false;
+
+        ZoomImageView(Context context) {
+            super(context);
+            setScaleType(ScaleType.MATRIX);
+            scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override
+                public boolean onScale(ScaleGestureDetector detector) {
+                    if (!initialized) fitToScreen();
+                    float factor = detector.getScaleFactor();
+                    float curr = getCurrentScale();
+                    float target = curr * factor;
+                    float min = baseScale;
+                    float max = baseScale * 5f;
+                    if (target < min) factor = min / curr;
+                    else if (target > max) factor = max / curr;
+                    matrix.postScale(factor, factor, detector.getFocusX(), detector.getFocusY());
+                    fixBounds();
+                    setImageMatrix(matrix);
+                    return true;
+                }
+            });
+        }
+
+        private float getCurrentScale() {
+            matrix.getValues(values);
+            return values[Matrix.MSCALE_X];
+        }
+
+        boolean isZoomed() {
+            return initialized && getCurrentScale() > baseScale * 1.02f;
+        }
+
+        boolean isScaling() {
+            return scaleDetector.isInProgress();
+        }
+
+        void toggleDoubleTapZoom(float x, float y) {
+            if (!initialized) fitToScreen();
+            if (!initialized) return;
+            if (getCurrentScale() > baseScale * 1.2f) {
+                fitToScreen();
+            } else {
+                matrix.postScale(2.5f, 2.5f, x, y);
+                fixBounds();
+                setImageMatrix(matrix);
+            }
+        }
+
+        @Override
+        public void setImageBitmap(Bitmap bm) {
+            super.setImageBitmap(bm);
+            initialized = false;
+            fitToScreen();
+        }
+
+        @Override
+        public void setImageDrawable(Drawable drawable) {
+            super.setImageDrawable(drawable);
+            initialized = false;
+            if (drawable == null) {
+                matrix.reset();
+                baseScale = 1f;
+                setImageMatrix(matrix);
+            } else {
+                fitToScreen();
+            }
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            initialized = false;
+            fitToScreen();
+        }
+
+        void fitToScreen() {
+            Drawable d = getDrawable();
+            int vw = getWidth(), vh = getHeight();
+            if (d == null || vw <= 0 || vh <= 0) return;
+            int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+            if (dw <= 0 || dh <= 0) return;
+            matrix.reset();
+            RectF src = new RectF(0, 0, dw, dh);
+            RectF dst = new RectF(0, 0, vw, vh);
+            matrix.setRectToRect(src, dst, Matrix.ScaleToFit.CENTER);
+            baseScale = getCurrentScale();
+            setImageMatrix(matrix);
+            initialized = true;
+        }
+
+        private void fixBounds() {
+            Drawable d = getDrawable();
+            if (d == null) return;
+            RectF r = new RectF(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+            matrix.mapRect(r);
+            float vw = getWidth(), vh = getHeight();
+            float dx = 0, dy = 0;
+            if (r.width() <= vw) dx = (vw - r.width()) / 2f - r.left;
+            else if (r.left > 0) dx = -r.left;
+            else if (r.right < vw) dx = vw - r.right;
+
+            if (r.height() <= vh) dy = (vh - r.height()) / 2f - r.top;
+            else if (r.top > 0) dy = -r.top;
+            else if (r.bottom < vh) dy = vh - r.bottom;
+
+            if (dx != 0 || dy != 0) matrix.postTranslate(dx, dy);
+        }
+
+        void handleTouch(MotionEvent event) {
+            if (getDrawable() == null) return;
+            if (!initialized) fitToScreen();
+            scaleDetector.onTouchEvent(event);
+            int act = event.getActionMasked();
+            switch (act) {
+                case MotionEvent.ACTION_DOWN:
+                    last.set(event.getX(), event.getY());
+                    isDragging = true;
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    isDragging = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (isDragging && !scaleDetector.isInProgress() && event.getPointerCount() == 1 && isZoomed()) {
+                        float cx = event.getX(), cy = event.getY();
+                        matrix.postTranslate(cx - last.x, cy - last.y);
+                        fixBounds();
+                        setImageMatrix(matrix);
+                        last.set(cx, cy);
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_UP:
+                    isDragging = false;
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    isDragging = false;
+                    break;
+            }
+        }
+    }
+
     final Handler h = new Handler(Looper.getMainLooper());
     SharedPreferences sp;
 
@@ -53,7 +207,7 @@ public class ViewerActivity extends Activity {
     boolean prepared = false;
 
     FrameLayout root;
-    ImageView iv;
+    ZoomImageView iv;
     VideoView vv;
     MediaPlayer vmp;
     LinearLayout topBar, vBar;
@@ -130,8 +284,7 @@ public class ViewerActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
-        iv = new ImageView(this);
-        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv = new ZoomImageView(this);
         root.addView(iv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -181,7 +334,7 @@ public class ViewerActivity extends Activity {
         blp.topMargin = dp(58);
         root.addView(boostBadge, blp);
 
-        // Нижняя панель управления видео (в стиле аудиоплеера + ускорение)
+        // Нижняя панель управления видео
         vBar = new LinearLayout(this);
         vBar.setOrientation(LinearLayout.VERTICAL);
         vBar.setBackgroundColor(0xCC141416);
@@ -251,10 +404,19 @@ public class ViewerActivity extends Activity {
         gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
             public boolean onSingleTapConfirmed(MotionEvent e) {
-                if (boosting) return true;
+                if (boosting || (!isVid && iv.isScaling())) return true;
                 setControlsVisible(!controlsVisible);
                 if (controlsVisible) scheduleAutoHide();
                 return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(MotionEvent e) {
+                if (!isVid && !boosting) {
+                    iv.toggleDoubleTapZoom(e.getX(), e.getY());
+                    return true;
+                }
+                return false;
             }
 
             @Override
@@ -267,6 +429,7 @@ public class ViewerActivity extends Activity {
             @Override
             public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
                 if (boosting || e1 == null || e2 == null) return false;
+                if (!isVid && (iv.isZoomed() || iv.isScaling())) return false;
                 float dx = e2.getX() - e1.getX();
                 float dy = e2.getY() - e1.getY();
                 if (Math.abs(dx) > dp(80) && Math.abs(vx) > 300 && Math.abs(dx) > Math.abs(dy)) {
@@ -298,7 +461,12 @@ public class ViewerActivity extends Activity {
             if (touchInChrome) h.removeCallbacks(autoHide);
         }
         if (!touchInChrome) {
-            gd.onTouchEvent(ev);
+            if (!isVid) {
+                iv.handleTouch(ev);
+            }
+            if (isVid || (!iv.isScaling() && ev.getPointerCount() == 1)) {
+                gd.onTouchEvent(ev);
+            }
         }
         if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
             if (boosting) stopBoost();
