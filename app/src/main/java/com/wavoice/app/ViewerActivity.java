@@ -7,14 +7,17 @@ import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
 import android.graphics.PointF;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.AnimatedImageDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.media.MediaPlayer;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -252,6 +255,11 @@ public class ViewerActivity extends Activity {
                 || l.endsWith(".webm") || l.endsWith(".avi");
     }
 
+    static boolean isAnimFormat(String p) {
+        String l = p.toLowerCase(Locale.ROOT);
+        return l.endsWith(".webp") || l.endsWith(".gif");
+    }
+
     static String fmt(long ms) {
         if (ms < 0) ms = 0;
         long s = ms / 1000;
@@ -444,6 +452,13 @@ public class ViewerActivity extends Activity {
         show(idx);
     }
 
+    void stopAnim() {
+        Drawable d = iv != null ? iv.getDrawable() : null;
+        if (Build.VERSION.SDK_INT >= 28 && d instanceof AnimatedImageDrawable) {
+            ((AnimatedImageDrawable) d).stop();
+        }
+    }
+
     boolean hitView(View v, MotionEvent ev) {
         if (v == null || v.getVisibility() != View.VISIBLE) return false;
         int[] loc = new int[2];
@@ -477,8 +492,20 @@ public class ViewerActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (!isVid && iv != null) {
+            Drawable d = iv.getDrawable();
+            if (Build.VERSION.SDK_INT >= 28 && d instanceof AnimatedImageDrawable) {
+                ((AnimatedImageDrawable) d).start();
+            }
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
+        stopAnim();
         if (boosting) stopBoost();
         if (isVid && isPlayingNow()) {
             try {
@@ -495,6 +522,7 @@ public class ViewerActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopAnim();
         h.removeCallbacks(tick);
         h.removeCallbacks(autoHide);
         vmp = null;
@@ -624,6 +652,7 @@ public class ViewerActivity extends Activity {
         String p = paths.get(i);
         info.setText((i + 1) + " / " + paths.size());
 
+        stopAnim();
         h.removeCallbacks(tick);
         h.removeCallbacks(autoHide);
         if (boosting) {
@@ -697,6 +726,25 @@ public class ViewerActivity extends Activity {
             iv.setImageDrawable(null);
             final String path = p;
             new Thread(() -> {
+                if (Build.VERSION.SDK_INT >= 28 && isAnimFormat(path)) {
+                    Drawable dr = null;
+                    try {
+                        dr = ImageDecoder.decodeDrawable(ImageDecoder.createSource(new File(path)));
+                    } catch (Throwable ignored) {
+                    }
+                    if (dr != null) {
+                        final Drawable finalDr = dr;
+                        runOnUiThread(() -> {
+                            if (my == idx) {
+                                iv.setImageDrawable(finalDr);
+                                if (finalDr instanceof AnimatedImageDrawable) {
+                                    ((AnimatedImageDrawable) finalDr).start();
+                                }
+                            }
+                        });
+                        return;
+                    }
+                }
                 final Bitmap bm = decode(path);
                 runOnUiThread(() -> {
                     if (my == idx && bm != null) iv.setImageBitmap(bm);
