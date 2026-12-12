@@ -2686,15 +2686,21 @@ public class MainActivity extends Activity {
                 || l.endsWith(".opus") || l.endsWith(".m4a") || l.endsWith(".mp3") || l.endsWith(".ogg");
     }
 
-    static boolean textMentionsMedia(String s) {
+    static boolean textMentionsVideo(String s) {
         if (s == null) return false;
         String l = s.toLowerCase(Locale.ROOT);
-        return s.contains("\uD83D\uDCF7") || s.contains("\uD83C\uDFA5") || s.contains("\uD83D\uDCF9")
-                || s.contains("\uD83D\uDDBC")
-                || l.contains("фото") || l.contains("photo") || l.contains("видео")
-                || l.contains("video") || l.contains("gif") || l.contains("изображен")
-                || l.contains("image")
-                || l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".mp4");
+        return s.contains("\uD83C\uDFA5") || s.contains("\uD83D\uDCF9")
+                || l.contains("видео") || l.contains("video") || l.contains("gif")
+                || l.endsWith(".mp4") || l.endsWith(".3gp") || l.endsWith(".mkv") || l.endsWith(".mov");
+    }
+
+    static boolean textMentionsPhoto(String s) {
+        if (s == null) return false;
+        String l = s.toLowerCase(Locale.ROOT);
+        return s.contains("\uD83D\uDCF7") || s.contains("\uD83D\uDDBC")
+                || l.contains("фото") || l.contains("photo")
+                || l.contains("изображен") || l.contains("image")
+                || l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png");
     }
 
     static boolean textMentionsSticker(String s) {
@@ -2703,26 +2709,57 @@ public class MainActivity extends Activity {
         return s.contains("\uD83D\uDC9F") || l.contains("стикер") || l.contains("sticker") || l.endsWith(".webp");
     }
 
-    Item findLinkedItem(ArrayList<Item> pool, long t, String senderLabel, HashSet<String> usedPaths, long windowMs) {
+    static long parseDurationHintMs(String s) {
+        if (s == null) return -1L;
+        int open = s.lastIndexOf('(');
+        int close = s.lastIndexOf(')');
+        if (open < 0 || close <= open + 2) return -1L;
+        String inside = s.substring(open + 1, close).trim();
+        if (inside.indexOf(':') < 0) return -1L;
+        String[] parts = inside.split(":");
+        if (parts.length < 2 || parts.length > 3) return -1L;
+        try {
+            long sec = 0L;
+            for (String p : parts) {
+                int v = Integer.parseInt(p.trim());
+                if (v < 0) return -1L;
+                sec = sec * 60L + v;
+            }
+            return sec > 0 ? sec * 1000L : -1L;
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    Item findLinkedItem(ArrayList<Item> pool, long t, String senderLabel,
+                        HashSet<String> usedPaths, long beforeMs, long afterMs, long hintDurMs) {
         if (pool == null || pool.isEmpty()) return null;
         String sLow = senderLabel == null ? "" : senderLabel.toLowerCase(Locale.ROOT);
         int dot = sLow.indexOf(" · ");
         String shortSender = dot > 0 ? sLow.substring(0, dot).trim() : sLow;
 
         Item best = null;
-        long bestScore = windowMs;
+        long bestScore = Long.MAX_VALUE;
         for (int i = 0; i < pool.size(); i++) {
             Item it = pool.get(i);
             if (it == null || it.path == null || it.sent) continue;
             if (usedPaths != null && usedPaths.contains(it.path)) continue;
-            long diff = Math.abs(it.time - t);
-            if (diff > windowMs) continue;
-            long score = diff;
+            long delta = it.time - t;
+            if (delta < -beforeMs || delta > afterMs) continue;
+
+            if (hintDurMs > 0 && it.dur > 0) {
+                if (Math.abs(it.dur - hintDurMs) > 3000L) continue;
+            }
+
+            long score = Math.abs(delta);
             if (it.label != null && !shortSender.isEmpty()) {
                 String lbl = it.label.toLowerCase(Locale.ROOT);
                 if (lbl.equals(sLow) || lbl.contains(shortSender) || sLow.contains(lbl)) {
-                    score = diff / 4;
+                    score = score / 4;
                 }
+            }
+            if (hintDurMs > 0 && it.dur > 0 && Math.abs(it.dur - hintDurMs) <= 2000L) {
+                score = score / 5;
             }
             if (score < bestScore) {
                 bestScore = score;
@@ -2768,11 +2805,21 @@ public class MainActivity extends Activity {
         ArrayList<Item> combinedAudio = new ArrayList<>(voicePool.size() + audioPool.size());
         combinedAudio.addAll(voicePool);
         combinedAudio.addAll(audioPool);
-        ArrayList<Item> mediaPool = rawItems.size() > KIND_MEDIA ? new ArrayList<>(rawItems.get(KIND_MEDIA)) : new ArrayList<>();
+
+        ArrayList<Item> photoPool = new ArrayList<>();
+        ArrayList<Item> videoPool = new ArrayList<>();
+        if (rawItems.size() > KIND_MEDIA) {
+            for (Item it : rawItems.get(KIND_MEDIA)) {
+                if (it == null || it.path == null) continue;
+                if (isVideo(it.path)) videoPool.add(it);
+                else photoPool.add(it);
+            }
+        }
         ArrayList<Item> stickerPool = new ArrayList<>(stickerItems);
 
         HashSet<String> usedAudio = new HashSet<>();
-        HashSet<String> usedMedia = new HashSet<>();
+        HashSet<String> usedPhoto = new HashSet<>();
+        HashSet<String> usedVideo = new HashSet<>();
         HashSet<String> usedSticker = new HashSet<>();
 
         ArrayList<Object> out = new ArrayList<>();
@@ -2792,16 +2839,22 @@ public class MainActivity extends Activity {
             }
             TextEntry te = new TextEntry(m);
             te.mentionsAudio = textMentionsAudio(m.text);
-            te.mentionsMedia = textMentionsMedia(m.text);
+            boolean mentionsVideo = textMentionsVideo(m.text);
+            boolean mentionsPhoto = !mentionsVideo && textMentionsPhoto(m.text);
+            te.mentionsMedia = mentionsVideo || mentionsPhoto;
             te.mentionsSticker = textMentionsSticker(m.text);
+
+            long hintDur = parseDurationHintMs(m.text);
             if (te.mentionsAudio) {
-                te.linkedAudio = findLinkedItem(combinedAudio, m.t, m.label, usedAudio, 240000L);
+                te.linkedAudio = findLinkedItem(combinedAudio, m.t, m.label, usedAudio, 20000L, 120000L, hintDur);
             }
-            if (te.mentionsMedia) {
-                te.linkedMedia = findLinkedItem(mediaPool, m.t, m.label, usedMedia, 240000L);
+            if (mentionsVideo) {
+                te.linkedMedia = findLinkedItem(videoPool, m.t, m.label, usedVideo, 15000L, 90000L, hintDur);
+            } else if (mentionsPhoto) {
+                te.linkedMedia = findLinkedItem(photoPool, m.t, m.label, usedPhoto, 15000L, 45000L, -1L);
             }
             if (te.mentionsSticker) {
-                te.linkedSticker = findLinkedItem(stickerPool, m.t, m.label, usedSticker, 300000L);
+                te.linkedSticker = findLinkedItem(stickerPool, m.t, m.label, usedSticker, 20000L, 120000L, -1L);
             }
             out.add(te);
         }
