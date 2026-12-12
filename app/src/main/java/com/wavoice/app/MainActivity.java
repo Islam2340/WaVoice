@@ -15,11 +15,15 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ImageDecoder;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.AnimatedImageDrawable;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -1281,10 +1285,29 @@ public class MainActivity extends Activity {
         return st.st_mtime * 1000L;
     }
 
+    static long statCtimeMs(StructStat st) {
+        if (Build.VERSION.SDK_INT >= 27 && st.st_ctim != null) {
+            return st.st_ctim.tv_sec * 1000L + st.st_ctim.tv_nsec / 1000000L;
+        }
+        return st.st_ctime * 1000L;
+    }
+
     static long[] statFile(String path) {
         try {
             StructStat st = Os.lstat(path);
             return new long[]{statMtimeMs(st), st.st_size};
+        } catch (Throwable t) {
+            File f = new File(path);
+            return new long[]{f.lastModified(), f.length()};
+        }
+    }
+
+    static long[] statStickerFile(String path) {
+        try {
+            StructStat st = Os.lstat(path);
+            long mt = statMtimeMs(st);
+            long ct = statCtimeMs(st);
+            return new long[]{Math.max(mt, ct), st.st_size};
         } catch (Throwable t) {
             File f = new File(path);
             return new long[]{f.lastModified(), f.length()};
@@ -1346,30 +1369,37 @@ public class MainActivity extends Activity {
             "WhatsApp Business/Media/WhatsApp Business Stickers"
     };
 
+    void scanStickerDir(File dir, ArrayList<Item> out, HashSet<String> seenDirs) {
+        if (!dir.isDirectory() || !seenDirs.add(canon(dir))) return;
+        String dp = dir.getAbsolutePath();
+        String[] names = dir.list();
+        if (names == null) return;
+        for (String n : names) {
+            String l = n.toLowerCase(Locale.ROOT);
+            if (!l.endsWith(".webp") && !l.endsWith(".png")) continue;
+            String path = dp + "/" + n;
+            long[] st = statStickerFile(path);
+            if (st[1] <= 0) continue;
+            Item it = new Item();
+            it.path = path;
+            it.time = st[0];
+            it.len = st[1];
+            it.kind = KIND_MEDIA;
+            it.sent = path.contains("/Sent/");
+            out.add(it);
+        }
+    }
+
     ArrayList<Item> scanStickers() {
         ArrayList<Item> out = new ArrayList<>();
         HashSet<String> seenDirs = new HashSet<>();
         File base = Environment.getExternalStorageDirectory();
         for (String d : STICKER_ROOTS) {
             File dir = new File(base, d);
-            if (!dir.isDirectory() || !seenDirs.add(canon(dir))) continue;
-            String dp = dir.getAbsolutePath();
-            String[] names = dir.list();
-            if (names == null) continue;
-            for (String n : names) {
-                String l = n.toLowerCase(Locale.ROOT);
-                if (!l.endsWith(".webp") && !l.endsWith(".png")) continue;
-                String path = dp + "/" + n;
-                long[] st = statFile(path);
-                if (st[1] <= 0) continue;
-                Item it = new Item();
-                it.path = path;
-                it.time = st[0];
-                it.len = st[1];
-                it.kind = KIND_MEDIA;
-                it.sent = false;
-                out.add(it);
-            }
+            if (!dir.isDirectory()) continue;
+            scanStickerDir(dir, out, seenDirs);
+            File priv = new File(dir, "Private");
+            if (priv.isDirectory()) scanStickerDir(priv, out, seenDirs);
         }
         Collections.sort(out, (a, b) -> Long.compare(b.time, a.time));
         return out;
@@ -2670,23 +2700,23 @@ public class MainActivity extends Activity {
     static boolean textMentionsSticker(String s) {
         if (s == null) return false;
         String l = s.toLowerCase(Locale.ROOT);
-        return s.contains("\uD83D\uDC9F") || l.contains("стикер") || l.contains("sticker");
+        return s.contains("\uD83D\uDC9F") || l.contains("стикер") || l.contains("sticker") || l.endsWith(".webp");
     }
 
-    Item findLinkedItem(ArrayList<Item> pool, long t, String senderLabel, HashSet<String> usedPaths) {
+    Item findLinkedItem(ArrayList<Item> pool, long t, String senderLabel, HashSet<String> usedPaths, long windowMs) {
         if (pool == null || pool.isEmpty()) return null;
         String sLow = senderLabel == null ? "" : senderLabel.toLowerCase(Locale.ROOT);
         int dot = sLow.indexOf(" · ");
         String shortSender = dot > 0 ? sLow.substring(0, dot).trim() : sLow;
 
         Item best = null;
-        long bestScore = 240000L;
+        long bestScore = windowMs;
         for (int i = 0; i < pool.size(); i++) {
             Item it = pool.get(i);
             if (it == null || it.path == null || it.sent) continue;
             if (usedPaths != null && usedPaths.contains(it.path)) continue;
             long diff = Math.abs(it.time - t);
-            if (diff > 240000L) continue;
+            if (diff > windowMs) continue;
             long score = diff;
             if (it.label != null && !shortSender.isEmpty()) {
                 String lbl = it.label.toLowerCase(Locale.ROOT);
@@ -2765,13 +2795,13 @@ public class MainActivity extends Activity {
             te.mentionsMedia = textMentionsMedia(m.text);
             te.mentionsSticker = textMentionsSticker(m.text);
             if (te.mentionsAudio) {
-                te.linkedAudio = findLinkedItem(combinedAudio, m.t, m.label, usedAudio);
+                te.linkedAudio = findLinkedItem(combinedAudio, m.t, m.label, usedAudio, 240000L);
             }
             if (te.mentionsMedia) {
-                te.linkedMedia = findLinkedItem(mediaPool, m.t, m.label, usedMedia);
+                te.linkedMedia = findLinkedItem(mediaPool, m.t, m.label, usedMedia, 240000L);
             }
             if (te.mentionsSticker) {
-                te.linkedSticker = findLinkedItem(stickerPool, m.t, m.label, usedSticker);
+                te.linkedSticker = findLinkedItem(stickerPool, m.t, m.label, usedSticker, 300000L);
             }
             out.add(te);
         }
@@ -2805,6 +2835,13 @@ public class MainActivity extends Activity {
         startActivity(i);
     }
 
+    static void stopAnim(ImageView iv) {
+        Drawable d = iv.getDrawable();
+        if (Build.VERSION.SDK_INT >= 28 && d instanceof AnimatedImageDrawable) {
+            ((AnimatedImageDrawable) d).stop();
+        }
+    }
+
     Bitmap makeThumb(String path) {
         try {
             if (Build.VERSION.SDK_INT >= 29) {
@@ -2835,6 +2872,7 @@ public class MainActivity extends Activity {
     }
 
     void bindThumb(final ImageView iv, final Item it) {
+        stopAnim(iv);
         iv.setTag(it.path);
         Bitmap b = thumbs.get(it.path);
         if (b != null) {
@@ -2851,6 +2889,58 @@ public class MainActivity extends Activity {
                 h.post(() -> {
                     if (it.path.equals(iv.getTag())) iv.setImageBitmap(bm);
                 });
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    void bindSticker(final ImageView iv, final Item it) {
+        stopAnim(iv);
+        iv.setTag(it.path);
+        if (Build.VERSION.SDK_INT < 28) {
+            bindThumb(iv, it);
+            return;
+        }
+        Bitmap cached = thumbs.get(it.path);
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            return;
+        }
+        iv.setImageDrawable(null);
+        try {
+            thumbEx.execute(() -> {
+                if (!it.path.equals(iv.getTag())) return;
+                Drawable dr = null;
+                try {
+                    ImageDecoder.Source src = ImageDecoder.createSource(new File(it.path));
+                    dr = ImageDecoder.decodeDrawable(src, (decoder, info, s) -> {
+                        int max = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
+                        if (max > 240) {
+                            int ss = 1;
+                            while (max / (ss * 2) >= 200) ss *= 2;
+                            decoder.setTargetSampleSize(ss);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+                if (dr instanceof AnimatedImageDrawable) {
+                    final Drawable finalDr = dr;
+                    h.post(() -> {
+                        if (it.path.equals(iv.getTag())) {
+                            iv.setImageDrawable(finalDr);
+                            ((AnimatedImageDrawable) finalDr).start();
+                        }
+                    });
+                } else {
+                    final Bitmap bm = makeThumb(it.path);
+                    if (bm != null) thumbs.put(it.path, bm);
+                    final Drawable fallback = dr;
+                    h.post(() -> {
+                        if (!it.path.equals(iv.getTag())) return;
+                        if (bm != null) iv.setImageBitmap(bm);
+                        else if (fallback != null) iv.setImageDrawable(fallback);
+                    });
+                }
             });
         } catch (Exception ignored) {
         }
@@ -3609,9 +3699,17 @@ public class MainActivity extends Activity {
 
                 final Item lm = te.linkedMedia;
                 final Item ls = te.linkedSticker;
+                LinearLayout.LayoutParams tlp = (LinearLayout.LayoutParams) mv.thumbBox.getLayoutParams();
                 if (lm != null && lm.path != null) {
+                    if (tlp.width != dp(156) || tlp.height != dp(92)) {
+                        tlp.width = dp(156);
+                        tlp.height = dp(92);
+                        mv.thumbBox.setLayoutParams(tlp);
+                    }
                     mv.thumbBox.setVisibility(View.VISIBLE);
+                    mv.thumb.setBackgroundColor(CARD);
                     mv.thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    mv.mediaBadge.setVisibility(View.VISIBLE);
                     boolean vid = isVideo(lm.path);
                     mv.mediaBadge.setText(vid
                             ? (lm.dur > 0 ? "▶ ВИДЕО " + fmt(lm.dur) : "▶ ВИДЕО")
@@ -3619,12 +3717,19 @@ public class MainActivity extends Activity {
                     bindThumb(mv.thumb, lm);
                     mv.thumbBox.setOnClickListener(v -> openSingleMediaViewer(lm));
                 } else if (ls != null && ls.path != null) {
+                    if (tlp.width != dp(116) || tlp.height != dp(116)) {
+                        tlp.width = dp(116);
+                        tlp.height = dp(116);
+                        mv.thumbBox.setLayoutParams(tlp);
+                    }
                     mv.thumbBox.setVisibility(View.VISIBLE);
+                    mv.thumb.setBackgroundColor(Color.TRANSPARENT);
                     mv.thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    mv.mediaBadge.setText("СТИКЕР");
-                    bindThumb(mv.thumb, ls);
+                    mv.mediaBadge.setVisibility(View.GONE);
+                    bindSticker(mv.thumb, ls);
                     mv.thumbBox.setOnClickListener(v -> openSingleMediaViewer(ls));
                 } else {
+                    stopAnim(mv.thumb);
                     mv.thumbBox.setVisibility(View.GONE);
                     mv.thumb.setTag(null);
                     mv.thumb.setImageDrawable(null);
@@ -3641,6 +3746,8 @@ public class MainActivity extends Activity {
                     subStr += isVideo(lm.path) ? " · видео" : " · фото";
                 } else if (ls != null) {
                     subStr += " · стикер";
+                } else if (te.mentionsSticker) {
+                    subStr += " · стикер не найден";
                 }
                 mv.sub.setText(subStr);
                 cv.setBackgroundColor(isAudioCur ? CARD : 0x00000000);
