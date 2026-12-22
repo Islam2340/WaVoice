@@ -3569,6 +3569,11 @@ public class MainActivity extends Activity {
         }
         l.addView(rg);
 
+        Button bExportChat = new Button(this);
+        bExportChat.setText("Экспорт чата из архива WhatsApp");
+        bExportChat.setOnClickListener(v -> startActivity(new Intent(this, ChatExportActivity.class)));
+        l.addView(bExportChat);
+
         Button bClear = new Button(this);
         bClear.setText("Очистить сохранённые имена");
         bClear.setOnClickListener(v -> {
