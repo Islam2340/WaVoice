@@ -2,6 +2,8 @@ package com.wavoice.app;
 
 import android.app.Activity;
 import android.app.DatePickerDialog;
+import android.app.DownloadManager;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -18,6 +20,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Layout;
 import android.text.StaticLayout;
@@ -83,13 +86,15 @@ public class ChatExportActivity extends Activity {
     String chatTitle = "Чат WhatsApp";
 
     long fromMs = 0L, toMs = Long.MAX_VALUE;
+    boolean userPickedPeriod = false;
     int formatIdx = 0; // 0 = HTML, 1 = PDF, 2 = TXT
     boolean includeMedia = true;
     float density;
 
     TextView tvInfo, tvStats, tvFrom, tvTo, tvStatus;
     Switch swMedia;
-    Button bExport, bShareLast;
+    Button bExport, bShareLast, bOpenFolder;
+    RadioButton[] formatButtons = new RadioButton[3];
     File lastExported;
 
     int dp(int v) {
@@ -112,9 +117,27 @@ public class ChatExportActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
 
+        if (b != null) {
+            fromMs = b.getLong("fromMs", 0L);
+            toMs = b.getLong("toMs", Long.MAX_VALUE);
+            userPickedPeriod = b.getBoolean("userPickedPeriod", false);
+            formatIdx = b.getInt("formatIdx", 0);
+            includeMedia = b.getBoolean("includeMedia", true);
+        }
+
         workDir = new File(getCacheDir(), "chat_export_tmp");
         buildUi();
         handleIntent(getIntent());
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putLong("fromMs", fromMs);
+        out.putLong("toMs", toMs);
+        out.putBoolean("userPickedPeriod", userPickedPeriod);
+        out.putInt("formatIdx", formatIdx);
+        out.putBoolean("includeMedia", includeMedia);
     }
 
     @Override
@@ -203,7 +226,7 @@ public class ChatExportActivity extends Activity {
         swMedia = new Switch(this);
         swMedia.setText("Включить фото и медиафайлы");
         swMedia.setTextColor(TXT);
-        swMedia.setChecked(true);
+        swMedia.setChecked(includeMedia);
         swMedia.setPadding(0, dp(16), 0, dp(12));
         swMedia.setOnCheckedChangeListener((b, on) -> {
             includeMedia = on;
@@ -220,15 +243,22 @@ public class ChatExportActivity extends Activity {
                 "TXT (текст, либо ZIP с папкой media при фото)"
         };
         for (int i = 0; i < fmts.length; i++) {
-            final int idx = i;
             RadioButton rb = new RadioButton(this);
             rb.setId(View.generateViewId());
             rb.setText(fmts[i]);
             rb.setTextColor(TXT);
-            rb.setOnClickListener(v -> formatIdx = idx);
             rg.addView(rb);
-            if (i == 0) rg.check(rb.getId());
+            formatButtons[i] = rb;
         }
+        rg.check(formatButtons[Math.min(Math.max(formatIdx, 0), 2)].getId());
+        rg.setOnCheckedChangeListener((group, checkedId) -> {
+            for (int i = 0; i < formatButtons.length; i++) {
+                if (formatButtons[i].getId() == checkedId) {
+                    formatIdx = i;
+                    break;
+                }
+            }
+        });
         body.addView(rg);
 
         bExport = new Button(this);
@@ -250,6 +280,12 @@ public class ChatExportActivity extends Activity {
         });
         body.addView(bShareLast);
 
+        bOpenFolder = new Button(this);
+        bOpenFolder.setText("Открыть папку");
+        bOpenFolder.setVisibility(View.GONE);
+        bOpenFolder.setOnClickListener(v -> openExportFolder());
+        body.addView(bOpenFolder);
+
         tvStatus = mkTv("", 13, SUB, false);
         tvStatus.setPadding(0, dp(10), 0, 0);
         body.addView(tvStatus);
@@ -258,6 +294,26 @@ public class ChatExportActivity extends Activity {
         root.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
+    }
+
+    void openExportFolder() {
+        File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WaSpy");
+        if (!dl.exists()) dl.mkdirs();
+        try {
+            Uri uri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:Download/WaSpy");
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "vnd.android.document/directory");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            return;
+        } catch (Exception ignored) {
+        }
+        try {
+            startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+        } catch (Exception e) {
+            Toast.makeText(this, "Папка: Downloads/WaSpy", Toast.LENGTH_LONG).show();
+        }
     }
 
     void pickFile() {
@@ -271,6 +327,7 @@ public class ChatExportActivity extends Activity {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null) {
+            userPickedPeriod = false;
             ArrayList<Uri> uris = new ArrayList<>();
             uris.add(data.getData());
             loadUris(uris);
@@ -308,6 +365,7 @@ public class ChatExportActivity extends Activity {
         tvInfo.setText("Чтение архива WhatsApp…");
         bExport.setEnabled(false);
         bShareLast.setVisibility(View.GONE);
+        bOpenFolder.setVisibility(View.GONE);
         new Thread(() -> {
             try {
                 clearDir(workDir);
@@ -372,8 +430,10 @@ public class ChatExportActivity extends Activity {
                         tvInfo.setText("Не удалось распознать сообщения в файле.");
                         return;
                     }
-                    fromMs = allMsgs.get(0).time;
-                    toMs = allMsgs.get(allMsgs.size() - 1).time;
+                    if (!userPickedPeriod) {
+                        fromMs = allMsgs.get(0).time;
+                        toMs = allMsgs.get(allMsgs.size() - 1).time;
+                    }
                     tvInfo.setText(chatTitle + " · всего " + allMsgs.size() + " сообщ., медиафайлов: " + mediaFiles.size());
                     updateDateLabels();
                     updateStats();
@@ -474,13 +534,32 @@ public class ChatExportActivity extends Activity {
         return -1L;
     }
 
+    static long endOfTodayMs() {
+        Calendar c = Calendar.getInstance();
+        c.set(Calendar.HOUR_OF_DAY, 23);
+        c.set(Calendar.MINUTE, 59);
+        c.set(Calendar.SECOND, 59);
+        c.set(Calendar.MILLISECOND, 999);
+        return c.getTimeInMillis();
+    }
+
+    static long startOfTodayMs() {
+        Calendar c = Calendar.getInstance();
+        c.set(Calendar.HOUR_OF_DAY, 0);
+        c.set(Calendar.MINUTE, 0);
+        c.set(Calendar.SECOND, 0);
+        c.set(Calendar.MILLISECOND, 0);
+        return c.getTimeInMillis();
+    }
+
     void applyPresetDays(int days) {
         if (allMsgs.isEmpty()) return;
-        toMs = System.currentTimeMillis();
+        userPickedPeriod = true;
         if (days <= 0) {
             fromMs = allMsgs.get(0).time;
             toMs = allMsgs.get(allMsgs.size() - 1).time;
         } else {
+            toMs = endOfTodayMs();
             fromMs = toMs - days * 86400000L;
         }
         updateDateLabels();
@@ -491,14 +570,25 @@ public class ChatExportActivity extends Activity {
         Calendar c = Calendar.getInstance();
         long cur = isFrom ? fromMs : toMs;
         if (cur > 0 && cur < Long.MAX_VALUE) c.setTimeInMillis(cur);
-        new DatePickerDialog(this, (view, y, m, d) -> {
+        DatePickerDialog dlg = new DatePickerDialog(this, (view, y, m, d) -> {
             Calendar sel = Calendar.getInstance();
             sel.set(y, m, d, isFrom ? 0 : 23, isFrom ? 0 : 59, isFrom ? 0 : 59);
+            sel.set(Calendar.MILLISECOND, isFrom ? 0 : 999);
+            userPickedPeriod = true;
             if (isFrom) fromMs = sel.getTimeInMillis();
             else toMs = sel.getTimeInMillis();
             updateDateLabels();
             updateStats();
-        }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show();
+        }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH));
+
+        dlg.setButton(DialogInterface.BUTTON_NEUTRAL, "Сегодня", (dialog, which) -> {
+            userPickedPeriod = true;
+            if (isFrom) fromMs = startOfTodayMs();
+            else toMs = endOfTodayMs();
+            updateDateLabels();
+            updateStats();
+        });
+        dlg.show();
     }
 
     void updateDateLabels() {
@@ -564,6 +654,7 @@ public class ChatExportActivity extends Activity {
                 h.post(() -> {
                     bExport.setEnabled(true);
                     bShareLast.setVisibility(View.VISIBLE);
+                    bOpenFolder.setVisibility(View.VISIBLE);
                     tvStatus.setText("Сохранено: Downloads/WaSpy/" + out.getName());
                     Toast.makeText(this, "Готово!", Toast.LENGTH_SHORT).show();
                 });
@@ -668,10 +759,10 @@ public class ChatExportActivity extends Activity {
             if (includeMedia && m.mediaName != null && isImage(m.mediaName)) {
                 File mf = mediaFiles.get(m.mediaName.toLowerCase(Locale.ROOT));
                 if (mf != null && mf.exists()) {
-                    bm = decodeScaled(mf, 1600);
+                    bm = decodeForPdf(mf, 900);
                     if (bm != null) {
                         float maxW = contentW;
-                        float maxH = 460f;
+                        float maxH = 440f;
                         float sc = Math.min(maxW / bm.getWidth(), maxH / bm.getHeight());
                         if (sc > 1f) sc = 1f;
                         drawW = bm.getWidth() * sc;
@@ -706,6 +797,29 @@ public class ChatExportActivity extends Activity {
             doc.writeTo(fos);
         }
         doc.close();
+    }
+
+    static Bitmap decodeForPdf(File f, int maxSide) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            int ss = 1;
+            while (o.outWidth / (ss * 2) >= maxSide || o.outHeight / (ss * 2) >= maxSide) ss *= 2;
+            o = new BitmapFactory.Options();
+            o.inSampleSize = ss;
+            o.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap raw = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            if (raw == null) return null;
+            int w = raw.getWidth(), h = raw.getHeight();
+            if (w <= maxSide && h <= maxSide) return raw;
+            float sc = Math.min((float) maxSide / w, (float) maxSide / h);
+            Bitmap scaled = Bitmap.createScaledBitmap(raw, Math.max(1, (int) (w * sc)), Math.max(1, (int) (h * sc)), true);
+            raw.recycle();
+            return scaled;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     static Bitmap decodeScaled(File f, int maxSide) {
