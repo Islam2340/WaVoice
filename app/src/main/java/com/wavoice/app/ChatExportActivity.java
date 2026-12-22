@@ -3,6 +3,7 @@ package com.wavoice.app;
 import android.app.Activity;
 import android.app.DatePickerDialog;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -16,6 +17,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.OpenableColumns;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -219,11 +221,12 @@ public class ChatExportActivity extends Activity {
         for (int i = 0; i < fmts.length; i++) {
             final int idx = i;
             RadioButton rb = new RadioButton(this);
+            rb.setId(View.generateViewId());
             rb.setText(fmts[i]);
             rb.setTextColor(TXT);
-            rb.setChecked(i == 0);
             rb.setOnClickListener(v -> formatIdx = idx);
             rg.addView(rb);
+            if (i == 0) rg.check(rb.getId());
         }
         body.addView(rg);
 
@@ -291,6 +294,15 @@ public class ChatExportActivity extends Activity {
         }
     }
 
+    static boolean isZipFile(File f) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] h = new byte[4];
+            return fis.read(h) == 4 && h[0] == 0x50 && h[1] == 0x4B;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     void loadUris(final ArrayList<Uri> uris) {
         tvInfo.setText("Чтение архива WhatsApp…");
         bExport.setEnabled(false);
@@ -302,12 +314,26 @@ public class ChatExportActivity extends Activity {
                 allMsgs.clear();
                 mediaFiles.clear();
                 File chatTxt = null;
+                int fileIdx = 0;
 
                 for (Uri u : uris) {
-                    String name = guessName(u);
-                    if (name.toLowerCase(Locale.ROOT).endsWith(".zip")) {
-                        try (InputStream is = getContentResolver().openInputStream(u);
-                             ZipInputStream zis = new ZipInputStream(is)) {
+                    String name = queryDisplayName(u);
+                    String mime = getContentResolver().getType(u);
+                    if (name == null || name.trim().isEmpty()) {
+                        name = "file_" + (++fileIdx);
+                    }
+                    File raw = new File(workDir, "raw_" + (++fileIdx) + "_" + name.replace('/', '_'));
+                    try (InputStream is = getContentResolver().openInputStream(u);
+                         FileOutputStream fos = new FileOutputStream(raw)) {
+                        if (is == null) continue;
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                    }
+
+                    String low = name.toLowerCase(Locale.ROOT);
+                    if (low.endsWith(".zip") || "application/zip".equals(mime) || isZipFile(raw)) {
+                        try (ZipInputStream zis = new ZipInputStream(new FileInputStream(raw))) {
                             ZipEntry ze;
                             byte[] buf = new byte[16384];
                             while ((ze = zis.getNextEntry()) != null) {
@@ -326,20 +352,12 @@ public class ChatExportActivity extends Activity {
                                 }
                             }
                         }
+                        raw.delete();
+                    } else if (low.endsWith(".txt") || (mime != null && mime.startsWith("text/"))) {
+                        chatTxt = raw;
+                        chatTitle = cleanTitle(name);
                     } else {
-                        File out = new File(workDir, name);
-                        try (InputStream is = getContentResolver().openInputStream(u);
-                             FileOutputStream fos = new FileOutputStream(out)) {
-                            byte[] buf = new byte[16384];
-                            int n;
-                            while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
-                        }
-                        if (name.toLowerCase(Locale.ROOT).endsWith(".txt")) {
-                            chatTxt = out;
-                            chatTitle = cleanTitle(name);
-                        } else {
-                            mediaFiles.put(name.toLowerCase(Locale.ROOT), out);
-                        }
+                        mediaFiles.put(low, raw);
                     }
                 }
 
@@ -366,12 +384,25 @@ public class ChatExportActivity extends Activity {
         }).start();
     }
 
-    String guessName(Uri u) {
+    String queryDisplayName(Uri u) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(u, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null && !n.trim().isEmpty()) return n.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
         String s = u.getLastPathSegment();
-        if (s == null) return "export.zip";
+        if (s == null) return null;
         int sl = Math.max(s.lastIndexOf('/'), s.lastIndexOf(':'));
-        String n = sl >= 0 ? s.substring(sl + 1) : s;
-        return n.isEmpty() ? "export.zip" : n;
+        return sl >= 0 ? s.substring(sl + 1) : s;
     }
 
     static String cleanTitle(String fn) {
