@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfDocument;
@@ -627,7 +628,7 @@ public class ChatExportActivity extends Activity {
                 if (includeMedia && m.mediaName != null && isImage(m.mediaName)) {
                     File mf = mediaFiles.get(m.mediaName.toLowerCase(Locale.ROOT));
                     if (mf != null && mf.exists()) {
-                        String b64 = imgToBase64(mf, 900);
+                        String b64 = imgToBase64(mf, 1200);
                         if (b64 != null) w.write("<img src='data:image/jpeg;base64," + b64 + "'/>");
                     }
                 }
@@ -651,6 +652,8 @@ public class ChatExportActivity extends Activity {
         pBody.setColor(Color.BLACK);
         pBody.setTextSize(11f);
 
+        Paint pImg = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+
         int pageNum = 1;
         PdfDocument.Page page = doc.startPage(new PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create());
         Canvas canvas = page.getCanvas();
@@ -661,12 +664,23 @@ public class ChatExportActivity extends Activity {
             StaticLayout sl = StaticLayout.Builder.obtain(m.text, 0, m.text.length(), pBody, contentW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL).build();
             Bitmap bm = null;
+            float drawW = 0f, drawH = 0f;
             if (includeMedia && m.mediaName != null && isImage(m.mediaName)) {
                 File mf = mediaFiles.get(m.mediaName.toLowerCase(Locale.ROOT));
-                if (mf != null && mf.exists()) bm = decodeScaled(mf, 300);
+                if (mf != null && mf.exists()) {
+                    bm = decodeScaled(mf, 1600);
+                    if (bm != null) {
+                        float maxW = contentW;
+                        float maxH = 460f;
+                        float sc = Math.min(maxW / bm.getWidth(), maxH / bm.getHeight());
+                        if (sc > 1f) sc = 1f;
+                        drawW = bm.getWidth() * sc;
+                        drawH = bm.getHeight() * sc;
+                    }
+                }
             }
-            float blockH = 16 + sl.getHeight() + (bm != null ? bm.getHeight() + 8 : 0) + 12;
-            if (y + blockH > pageH - pad) {
+            float blockH = 16 + sl.getHeight() + (bm != null ? drawH + 8 : 0) + 12;
+            if (y + blockH > pageH - pad && y > pad) {
                 doc.finishPage(page);
                 page = doc.startPage(new PdfDocument.PageInfo.Builder(pageW, pageH, ++pageNum).create());
                 canvas = page.getCanvas();
@@ -680,8 +694,9 @@ public class ChatExportActivity extends Activity {
             canvas.restore();
             y += sl.getHeight() + 4;
             if (bm != null) {
-                canvas.drawBitmap(bm, pad, y, null);
-                y += bm.getHeight() + 6;
+                RectF dst = new RectF(pad, y, pad + drawW, y + drawH);
+                canvas.drawBitmap(bm, null, dst, pImg);
+                y += drawH + 6;
                 bm.recycle();
             }
             y += 8;
@@ -719,7 +734,7 @@ public class ChatExportActivity extends Activity {
         Bitmap bm = decodeScaled(f, maxSide);
         if (bm == null) return null;
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        bm.compress(Bitmap.CompressFormat.JPEG, 75, bos);
+        bm.compress(Bitmap.CompressFormat.JPEG, 80, bos);
         bm.recycle();
         return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
     }
